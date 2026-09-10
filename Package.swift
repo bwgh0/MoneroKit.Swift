@@ -25,6 +25,9 @@ let package = Package(
                 .product(name: "GRDB", package: "GRDB.swift"),
                 .product(name: "HdWalletKit", package: "HdWalletKit.Swift"),
                 .product(name: "HsToolKit", package: "HsToolKit.Swift"),
+            ],
+            resources: [
+                .copy("Resources/tls-roots.pem"),
             ]
 
         ),

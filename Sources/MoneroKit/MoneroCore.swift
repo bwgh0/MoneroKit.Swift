@@ -367,7 +367,15 @@ class MoneroCore {
         let cDaemonLogin = strdup(((node.login ?? "") as NSString).utf8String)
         let cDaemonPassword = strdup(((node.password ?? "") as NSString).utf8String)
         let cProxy = strdup(((node.proxy ?? "") as NSString).utf8String)
-        let useSSL = node.url.scheme?.lowercased() == "https"
+        // use_ssl=true makes wallet2 demand a certificate-verified TLS
+        // connection (fail closed); use_ssl=false keeps wallet2's autodetect
+        // (TLS when offered, peer never verified). iOS has no system CA store
+        // OpenSSL can read, so verification runs against the bundled roots
+        // via MONERO_TLS_CA_FILE.
+        let useSSL = node.requireVerifiedTLS
+        if useSSL, let caPath = Bundle.module.path(forResource: "tls-roots", ofType: "pem") {
+            setenv("MONERO_TLS_CA_FILE", caPath, 1)
+        }
         NSLog("[MoneroCore] Initializing wallet with daemon: \(node.url.absoluteString), useSSL=\(useSSL), proxy=\(node.proxy ?? "none")")
         let initSuccess = MONERO_Wallet_init(walletPtr, cDaemonAddress, 0, cDaemonLogin, cDaemonPassword, useSSL, false, cProxy)
         free(cProxy)
