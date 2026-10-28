@@ -369,9 +369,16 @@ class MoneroCore {
         let cProxy = strdup(((node.proxy ?? "") as NSString).utf8String)
         // use_ssl=true makes wallet2 demand a certificate-verified TLS
         // connection (fail closed); use_ssl=false keeps wallet2's autodetect
-        // (TLS when offered, peer never verified). iOS has no system CA store
-        // OpenSSL can read, so verification runs against the bundled roots
-        // via MONERO_TLS_CA_FILE.
+        // (TLS first, peer never verified, plain only if the node offers no
+        // TLS). iOS has no system CA store OpenSSL can read, so verification
+        // runs against the bundled roots via MONERO_TLS_CA_FILE.
+        //
+        // Only requireVerifiedTLS turns verification on, never the https
+        // scheme alone: public https nodes such as nodes.hashvault.pro and
+        // node.sethforprivacy.com serve monerod's self-signed certificate,
+        // and verification drops them (wallet2 v0.18.5 release 4, simulator:
+        // autodetect reaches all three https default nodes, use_ssl=true
+        // with the bundled roots reaches only node.monero.one).
         let useSSL = node.requireVerifiedTLS
         if useSSL, let caPath = Bundle.module.path(forResource: "tls-roots", ofType: "pem") {
             setenv("MONERO_TLS_CA_FILE", caPath, 1)
