@@ -1259,6 +1259,17 @@ struct Wallet
      * \brief importTrezorEncryptedKeyImagesJson — import key images from Trezor-style encrypted JSON
      */
     virtual bool importTrezorEncryptedKeyImagesJson(const std::string &json) = 0;
+
+    /*!
+     * \brief abortDaemonRequests - aborts the daemon request in flight and every later one
+     *
+     * Wraps wallet2::shutdown(): stops the refresh, wakes a request blocked on a silent
+     * daemon at once (no wait for the 3 min 30 s idle read timeout) and never reconnects.
+     * Takes no lock, so it is safe from any thread while another thread holds the daemon
+     * RPC mutex. Sticky: call it only right before the wallet is closed. Store and close
+     * still work after it; they make no daemon request.
+     */
+    virtual void abortDaemonRequests() = 0;
 };
 
 /**

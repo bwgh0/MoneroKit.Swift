@@ -1582,6 +1582,12 @@ void MONERO_Wallet_pauseRefresh(void* wallet_ptr) {
     return wallet->pauseRefresh();
     DEBUG_END()
 }
+void MONERO_Wallet_abortDaemonRequests(void* wallet_ptr) {
+    DEBUG_START()
+    Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
+    return wallet->abortDaemonRequests();
+    DEBUG_END()
+}
 bool MONERO_Wallet_refresh(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);

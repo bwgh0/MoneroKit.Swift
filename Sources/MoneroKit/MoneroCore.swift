@@ -672,6 +672,33 @@ class MoneroCore {
         NSLog("[MoneroCore] refreshQueue barrier took %.0fms", Date().timeIntervalSince(t4) * 1000)
     }
 
+    /// Abort the daemon request in flight before anything waits on it.
+    ///
+    /// wallet2's refresh holds its daemon RPC mutex for a whole
+    /// getblocks.bin request. On a silent node the read ends only at the
+    /// 3 min 30 s idle timeout, and the stop waits for it: the state
+    /// manager's worker sits on the same mutex in daemonBlockChainHeight,
+    /// and the store and closeWallet in stopCore() wait for the refresh.
+    /// wallet2::shutdown() wakes the blocked read at once and takes no
+    /// lock. It is sticky (the wallet never reconnects), so only stop()
+    /// calls it, on the path that always ends in closeWallet. Never call
+    /// it from stopWalletServices(): the network-down path runs that and
+    /// keeps the wallet open. Store and close make no daemon request and
+    /// still work after it.
+    ///
+    /// The listener stops first, so no new block restarts polling, and
+    /// polling stops before the abort, so the failed requests it causes
+    /// never publish an error state for a wallet that is closing. Both
+    /// stops are quick and stopWalletServices() repeats them as no-ops.
+    private func abortDaemonRequests() {
+        guard let walletPointer else { return }
+        walletListener.stop()
+        stateManager.stopPolling()
+        let t0 = Date()
+        MONERO_Wallet_abortDaemonRequests(walletPointer)
+        NSLog("[MoneroCore] abortDaemonRequests took %.0fms", Date().timeIntervalSince(t0) * 1000)
+    }
+
     /// Open the wallet without connecting to daemon or starting services.
     /// After this, walletPointer is set and address derivation works.
     func prepare() {
@@ -703,6 +730,7 @@ class MoneroCore {
 
     func stop() {
         NSLog("[MoneroCore] stop() called, self=\(Unmanaged.passUnretained(self).toOpaque())")
+        abortDaemonRequests()
         stopWalletServices()
         stopCore()
     }

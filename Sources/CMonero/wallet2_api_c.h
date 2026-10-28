@@ -659,6 +659,9 @@ extern ADDAPI const char* MONERO_Wallet_createPolyseed(const char* language);
 extern ADDAPI void MONERO_Wallet_startRefresh(void* wallet_ptr);
 //     virtual void pauseRefresh() = 0;
 extern ADDAPI void MONERO_Wallet_pauseRefresh(void* wallet_ptr);
+//     virtual void abortDaemonRequests() = 0;
+// Sticky (wallet2::shutdown): call only right before closeWallet.
+extern ADDAPI void MONERO_Wallet_abortDaemonRequests(void* wallet_ptr);
 //     virtual bool refresh() = 0;
 extern ADDAPI bool MONERO_Wallet_refresh(void* wallet_ptr);
 //     virtual void refreshAsync() = 0;

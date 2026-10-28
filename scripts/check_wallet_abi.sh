@@ -28,6 +28,10 @@ REQUIRED_SYMBOLS=(
     "N6Monero6Wallet14createPolyseed"
     "ElectrumWords14words_to_bytes"
     "ElectrumWords14bytes_to_words"
+    # Wallet::abortDaemonRequests (patch 0024, last Wallet vtable slot).
+    # MoneroCore.stop() calls it through the vtable; a library without it
+    # would dispatch past the end of the table.
+    "WalletImpl19abortDaemonRequests"
 )
 
 SLICES=(
