@@ -367,7 +367,22 @@ class MoneroCore {
         let cDaemonLogin = strdup(((node.login ?? "") as NSString).utf8String)
         let cDaemonPassword = strdup(((node.password ?? "") as NSString).utf8String)
         let cProxy = strdup(((node.proxy ?? "") as NSString).utf8String)
-        let useSSL = node.url.scheme?.lowercased() == "https"
+        // use_ssl=true makes wallet2 demand a certificate-verified TLS
+        // connection (fail closed); use_ssl=false keeps wallet2's autodetect
+        // (TLS first, peer never verified, plain only if the node offers no
+        // TLS). iOS has no system CA store OpenSSL can read, so verification
+        // runs against the bundled roots via MONERO_TLS_CA_FILE.
+        //
+        // Only requireVerifiedTLS turns verification on, never the https
+        // scheme alone: public https nodes such as nodes.hashvault.pro and
+        // node.sethforprivacy.com serve monerod's self-signed certificate,
+        // and verification drops them (wallet2 v0.18.5 release 4, simulator:
+        // autodetect reaches all three https default nodes, use_ssl=true
+        // with the bundled roots reaches only node.monero.one).
+        let useSSL = node.requireVerifiedTLS
+        if useSSL, let caPath = Bundle.module.path(forResource: "tls-roots", ofType: "pem") {
+            setenv("MONERO_TLS_CA_FILE", caPath, 1)
+        }
         NSLog("[MoneroCore] Initializing wallet with daemon: \(node.url.absoluteString), useSSL=\(useSSL), proxy=\(node.proxy ?? "none")")
         let initSuccess = MONERO_Wallet_init(walletPtr, cDaemonAddress, 0, cDaemonLogin, cDaemonPassword, useSSL, false, cProxy)
         free(cProxy)
@@ -657,6 +672,33 @@ class MoneroCore {
         NSLog("[MoneroCore] refreshQueue barrier took %.0fms", Date().timeIntervalSince(t4) * 1000)
     }
 
+    /// Abort the daemon request in flight before anything waits on it.
+    ///
+    /// wallet2's refresh holds its daemon RPC mutex for a whole
+    /// getblocks.bin request. On a silent node the read ends only at the
+    /// 3 min 30 s idle timeout, and the stop waits for it: the state
+    /// manager's worker sits on the same mutex in daemonBlockChainHeight,
+    /// and the store and closeWallet in stopCore() wait for the refresh.
+    /// wallet2::shutdown() wakes the blocked read at once and takes no
+    /// lock. It is sticky (the wallet never reconnects), so only stop()
+    /// calls it, on the path that always ends in closeWallet. Never call
+    /// it from stopWalletServices(): the network-down path runs that and
+    /// keeps the wallet open. Store and close make no daemon request and
+    /// still work after it.
+    ///
+    /// The listener stops first, so no new block restarts polling, and
+    /// polling stops before the abort, so the failed requests it causes
+    /// never publish an error state for a wallet that is closing. Both
+    /// stops are quick and stopWalletServices() repeats them as no-ops.
+    private func abortDaemonRequests() {
+        guard let walletPointer else { return }
+        walletListener.stop()
+        stateManager.stopPolling()
+        let t0 = Date()
+        MONERO_Wallet_abortDaemonRequests(walletPointer)
+        NSLog("[MoneroCore] abortDaemonRequests took %.0fms", Date().timeIntervalSince(t0) * 1000)
+    }
+
     /// Open the wallet without connecting to daemon or starting services.
     /// After this, walletPointer is set and address derivation works.
     func prepare() {
@@ -688,6 +730,7 @@ class MoneroCore {
 
     func stop() {
         NSLog("[MoneroCore] stop() called, self=\(Unmanaged.passUnretained(self).toOpaque())")
+        abortDaemonRequests()
         stopWalletServices()
         stopCore()
     }

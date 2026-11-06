@@ -92,6 +92,7 @@ struct PendingTransaction
     // commit transaction or save to file if filename is provided.
     virtual bool commit(const std::string &filename = "", bool overwrite = false) = 0;
     virtual std::string commitUR(int max_fragment_length = 130) = 0;
+    virtual std::string commitTrezor(uint64_t tx_index = 0) = 0;
     virtual uint64_t amount() const = 0;
     virtual uint64_t dust() const = 0;
     virtual uint64_t fee() const = 0;
@@ -498,6 +499,19 @@ struct Wallet
         BackgroundSync_Off = 0,
         BackgroundSync_ReusePassword = 1,
         BackgroundSync_CustomPassword = 2
+    };
+
+    enum MessageSignatureType {
+        MessageSignatureType_Invalid = 0,
+        MessageSignatureType_Spend,
+        MessageSignatureType_View
+    };
+
+    struct MessageSignatureResult {
+        bool valid = false;
+        unsigned version = 0;
+        bool old = false;
+        MessageSignatureType type = MessageSignatureType_Invalid;
     };
 
     virtual ~Wallet() = 0;
@@ -952,6 +966,7 @@ struct Wallet
      */
     virtual bool submitTransaction(const std::string &fileName) = 0;
     virtual bool submitTransactionUR(const std::string &input) = 0;
+    virtual bool submitTransactionHex(const std::string &input) = 0;
 
 
     /*!
@@ -1115,6 +1130,14 @@ struct Wallet
      * \return true if the signature verified, false otherwise
      */
     virtual bool verifySignedMessage(const std::string &message, const std::string &addres, const std::string &signature) const = 0;
+    /*!
+     * \brief verifySignedMessageWithDetails - verify a signature and identify the signing key and algorithm
+     * \param message - the message (arbitrary byte data)
+     * \param address - the address the signature claims to be made with
+     * \param signature - the signature
+     * \return the verification result, including the signature version and key type
+     */
+    virtual MessageSignatureResult verifySignedMessageWithDetails(const std::string &message, const std::string &address, const std::string &signature) const = 0;
 
     /*!
      * \brief signMultisigParticipant   signs given message with the multisig public signer key
@@ -1221,6 +1244,32 @@ struct Wallet
     static void setDeviceReceivedData(unsigned char* data, size_t len);
     static void setDeviceSendData(unsigned char* data, size_t len);
     static void setLedgerCallback(void (*sendToLedgerDevice)(unsigned char *command, unsigned int cmd_len));
+
+    //! serialize wallet cache to JSON
+    virtual std::string serializeCacheToJson() const = 0;
+
+    /*!
+     * \brief exportTrezorTdis — export transfer details for Trezor cold key-image sync as JSON
+     *
+     * Returns an object `{ "tdis": [ ... ] }` with hex pubkeys and indices per output.
+     */
+    virtual std::string exportTrezorTdis() const = 0;
+
+    /*!
+     * \brief importTrezorEncryptedKeyImagesJson — import key images from Trezor-style encrypted JSON
+     */
+    virtual bool importTrezorEncryptedKeyImagesJson(const std::string &json) = 0;
+
+    /*!
+     * \brief abortDaemonRequests - aborts the daemon request in flight and every later one
+     *
+     * Wraps wallet2::shutdown(): stops the refresh, wakes a request blocked on a silent
+     * daemon at once (no wait for the 3 min 30 s idle read timeout) and never reconnects.
+     * Takes no lock, so it is safe from any thread while another thread holds the daemon
+     * RPC mutex. Sticky: call it only right before the wallet is closed. Store and close
+     * still work after it; they make no daemon request.
+     */
+    virtual void abortDaemonRequests() = 0;
 };
 
 /**
