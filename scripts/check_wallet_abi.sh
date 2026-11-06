@@ -32,6 +32,16 @@ REQUIRED_SYMBOLS=(
     # MoneroCore.stop() calls it through the vtable; a library without it
     # would dispatch past the end of the table.
     "WalletImpl19abortDaemonRequests"
+    # Seed passphrase (SeedPassphrase.swift): C symbols, matched whole.
+    " _cn_slow_hash$"
+    " _sc_sub$"
+    " _sc_reduce32$"
+    " _polyseed_decode$"
+    " _polyseed_encode$"
+    " _polyseed_crypt$"
+    " _polyseed_is_encrypted$"
+    " _polyseed_keygen$"
+    " _polyseed_free$"
 )
 
 SLICES=(

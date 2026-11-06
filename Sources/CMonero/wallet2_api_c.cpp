@@ -1570,6 +1570,113 @@ const char* MONERO_Wallet_createPolyseed(const char* language) {
     DEBUG_END()
 }
 
+// MARK: Seed passphrase (MoneroOne)
+//
+// C entry points of libraries inside libMoneroCombined.a, declared here
+// because their headers are not part of this package:
+//   external/polyseed/include/polyseed.h (polyseed_coin and polyseed_status
+//   are C enums, passed as int), monero src/crypto/hash-ops.h and
+//   crypto-ops.h. scripts/check_wallet_abi.sh checks that the library
+//   defines each one.
+typedef struct polyseed_data polyseed_data;
+typedef struct polyseed_lang polyseed_lang;
+int polyseed_decode(const char* str, int coin, const polyseed_lang** lang_out, polyseed_data** seed_out);
+size_t polyseed_encode(const polyseed_data* seed, const polyseed_lang* lang, int coin, char* str_out);
+void polyseed_crypt(polyseed_data* seed, const char* password);
+int polyseed_is_encrypted(const polyseed_data* seed);
+void polyseed_keygen(const polyseed_data* seed, int coin, size_t key_size, uint8_t* key_out);
+void polyseed_free(polyseed_data* seed);
+void cn_slow_hash(const void* data, size_t length, char* hash, int variant, int prehashed, uint64_t height);
+void sc_sub(unsigned char* s, const unsigned char* a, const unsigned char* b);
+void sc_reduce32(unsigned char* s);
+
+static const int MO_POLYSEED_MONERO = 0;       // POLYSEED_MONERO
+static const int MO_POLYSEED_OK = 0;           // POLYSEED_OK
+static const size_t MO_POLYSEED_STR_SIZE = 360; // POLYSEED_STR_SIZE
+
+static void mo_wipe(void* ptr, size_t size) {
+    // volatile writes: the compiler may not drop them as dead stores.
+    volatile unsigned char* p = static_cast<volatile unsigned char*>(ptr);
+    while (size--) *p++ = 0;
+}
+
+// Decodes `phrase` as wallet2 does (Monero coin, any language). NULL when it
+// does not decode. Free with polyseed_free.
+static polyseed_data* mo_polyseed_decode(const char* phrase, const polyseed_lang** lang) {
+    if (phrase == NULL) return NULL;
+    polyseed_data* seed = NULL;
+    try {
+        if (polyseed_decode(phrase, MO_POLYSEED_MONERO, lang, &seed) != MO_POLYSEED_OK) return NULL;
+    } catch (...) {
+        // monero's utf8proc normalizer throws on an over-long phrase.
+        return NULL;
+    }
+    return seed;
+}
+
+bool MONERO_seedOffsetKey(const uint8_t* key, const char* passphrase, size_t passphrase_length, uint8_t* out) {
+    if (key == NULL || passphrase == NULL || out == NULL) return false;
+    // cryptonote::decrypt_key: crypto::cn_slow_hash(data, size, hash) is
+    // variant 0, not prehashed, height 0.
+    unsigned char hash[32];
+    cn_slow_hash(passphrase, passphrase_length, reinterpret_cast<char*>(hash), 0, 0, 0);
+    unsigned char result[32];
+    sc_sub(result, key, hash);
+    sc_reduce32(result);
+    memcpy(out, result, 32);
+    mo_wipe(hash, sizeof(hash));
+    mo_wipe(result, sizeof(result));
+    return true;
+}
+
+int MONERO_polyseed_isEncrypted(const char* phrase) {
+    polyseed_data* seed = mo_polyseed_decode(phrase, NULL);
+    if (seed == NULL) return -1;
+    int encrypted = polyseed_is_encrypted(seed) ? 1 : 0;
+    polyseed_free(seed);
+    return encrypted;
+}
+
+const char* MONERO_polyseed_crypt(const char* phrase, const char* password) {
+    if (password == NULL) return NULL;
+    const polyseed_lang* lang = NULL;
+    polyseed_data* seed = mo_polyseed_decode(phrase, &lang);
+    if (seed == NULL) return NULL;
+    try {
+        polyseed_crypt(seed, password);
+    } catch (...) {
+        // The normalized password does not fit POLYSEED_STR_SIZE.
+        polyseed_free(seed);
+        return NULL;
+    }
+    char encoded[MO_POLYSEED_STR_SIZE];
+    size_t length = 0;
+    try {
+        length = polyseed_encode(seed, lang, MO_POLYSEED_MONERO, encoded);
+    } catch (...) {
+        polyseed_free(seed);
+        mo_wipe(encoded, sizeof(encoded));
+        return NULL;
+    }
+    polyseed_free(seed);
+    char* buffer = static_cast<char*>(malloc(length + 1));
+    if (buffer != NULL) {
+        memcpy(buffer, encoded, length);
+        buffer[length] = '\0';
+    }
+    mo_wipe(encoded, sizeof(encoded));
+    return buffer;
+}
+
+bool MONERO_polyseed_keygen(const char* phrase, uint8_t* out) {
+    if (out == NULL) return false;
+    polyseed_data* seed = mo_polyseed_decode(phrase, NULL);
+    if (seed == NULL) return false;
+    polyseed_keygen(seed, MO_POLYSEED_MONERO, 32, out);
+    polyseed_free(seed);
+    return true;
+}
+
 void MONERO_Wallet_startRefresh(void* wallet_ptr) {
     DEBUG_START()
     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);

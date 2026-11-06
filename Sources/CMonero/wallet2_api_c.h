@@ -656,6 +656,32 @@ extern ADDAPI void MONERO_Wallet_init3(void* wallet_ptr, const char* argv0, cons
 extern ADDAPI const char* MONERO_Wallet_getPolyseed(void* wallet_ptr, const char* passphrase);
 //     static bool createPolyseed(std::string &seed_words, std::string &err, const std::string &language = "English");
 extern ADDAPI const char* MONERO_Wallet_createPolyseed(const char* language);
+
+// MARK: Seed passphrase (MoneroOne). In memory only: no wallet, no files.
+
+// The wallet2 seed offset, as `cryptonote::decrypt_key` applies it when
+// monero-wallet-cli, Feather or `WalletImpl::recover` restore a seed with an
+// offset: out = sc_reduce32(key - cn_slow_hash(passphrase)). The passphrase
+// is `passphrase_length` raw bytes, not normalized (wallet2 reads them as
+// typed). `key` and `out` are 32 bytes and may be the same buffer. The
+// reduce gives the key wallet2 stores (and `seed("")` encodes); wallet2's
+// own restore reduces the same key again, so the address is the same.
+// False when a pointer is NULL.
+extern ADDAPI bool MONERO_seedOffsetKey(const uint8_t* key, const char* passphrase, size_t passphrase_length, uint8_t* out);
+// Polyseed phrases, decoded with `polyseed_decode` for the Monero coin in
+// any language. 1: the phrase has the encrypted (passphrase) feature bit.
+// 0: it has not. -1: it does not decode.
+extern ADDAPI int MONERO_polyseed_isEncrypted(const char* phrase);
+// `polyseed_crypt`: encrypts a plain phrase or decrypts an encrypted one with
+// `password` (UTF-8; the library normalizes it to NFKD), then encodes it in
+// the phrase's own language. The birthday and other features stay. Returns
+// a malloc'd string (free with MONERO_free), or NULL when the phrase does
+// not decode or the normalized password does not fit the library buffer.
+extern ADDAPI const char* MONERO_polyseed_crypt(const char* phrase, const char* password);
+// `polyseed_keygen`: the 32-byte secret spend key of the phrase as it is
+// (wallet2 `create_from_polyseed` before its offset and reduce). False when
+// the phrase does not decode.
+extern ADDAPI bool MONERO_polyseed_keygen(const char* phrase, uint8_t* out);
 extern ADDAPI void MONERO_Wallet_startRefresh(void* wallet_ptr);
 //     virtual void pauseRefresh() = 0;
 extern ADDAPI void MONERO_Wallet_pauseRefresh(void* wallet_ptr);
