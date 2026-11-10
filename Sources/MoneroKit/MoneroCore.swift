@@ -41,8 +41,24 @@ class MoneroCore {
     private var cWalletPassword: UnsafeMutablePointer<CChar>?
     /// The password that older builds used for this file (the wallet id,
     /// which is also the directory name). A file that opens only with it is
-    /// re-keyed to `cWalletPassword` once it opens cleanly.
+    /// re-keyed to `cWalletPassword` once it opens cleanly. Nil once the
+    /// caller knows the file was re-keyed: from then on a file that opens
+    /// with the wallet id was put there by someone else.
     private var cLegacyWalletPassword: UnsafeMutablePointer<CChar>?
+    /// The primary address the caller keeps outside the wallet files (the
+    /// app keeps it in the Keychain). A file that opens to another address
+    /// is not this wallet's file and is not used.
+    private let expectedPrimaryAddress: String?
+    /// The primary address that `wallet` gives, as wallet2 makes it: a
+    /// view-only wallet's own address, or the address of a wallet made from
+    /// the seed. Nil for a hardware wallet and until known. Set by
+    /// `prepare()` (see `addressFromCredentials()`).
+    private(set) var credentialsPrimaryAddress: String?
+    /// True while this core counts as an open wallet in `WalletFileGate`.
+    private var holdsFileGate = false
+    /// True once the open wallet's files open with `cWalletPassword` and
+    /// not with the legacy password. Set by `prepare()`.
+    private(set) var walletFileUsesPassword = false
     private let logger: Logger?
     private let moneroCoreLogLevel: Int32? // 0..4
     private var restoreHeight: UInt64 = 0
@@ -114,9 +130,13 @@ class MoneroCore {
         return walletPointer
     }
 
-    init(wallet: MoneroWallet, account: UInt32, walletPath: String, walletPassword: String, legacyWalletPassword: String? = nil, node: Node, restoreHeight: UInt64, networkType: NetworkType, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32?) {
+    init(wallet: MoneroWallet, account: UInt32, walletPath: String, walletPassword: String, legacyWalletPassword: String? = nil, expectedPrimaryAddress: String? = nil, node: Node, restoreHeight: UInt64, networkType: NetworkType, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32?) {
         self.wallet = wallet
         self.account = account
+        self.expectedPrimaryAddress = expectedPrimaryAddress.flatMap { $0.isEmpty ? nil : $0 }
+        if case let .watch(address, _) = wallet, !address.isEmpty {
+            credentialsPrimaryAddress = address
+        }
         cWalletPath = strdup((walletPath as NSString).utf8String)
         cWalletPassword = strdup((walletPassword as NSString).utf8String)
         if let legacyWalletPassword, legacyWalletPassword != walletPassword {
@@ -153,6 +173,7 @@ class MoneroCore {
 
     deinit {
         wallet.clear()
+        releaseFileGate()
 
         // The passwords are secrets: zero them before the memory goes back.
         for ptr in [cWalletPassword, cLegacyWalletPassword].compactMap({ $0 }) {
@@ -168,7 +189,7 @@ class MoneroCore {
         stateManager.start(walletPointer: walletPointer, cWalletPassword: cWalletPassword)
     }
 
-    private func openWallet() throws {
+    private func openWallet(migrate: Bool = true) throws {
         if let moneroCoreLogLevel {
             MONERO_WalletManagerFactory_setLogLevel(moneroCoreLogLevel)
         }
@@ -179,14 +200,27 @@ class MoneroCore {
         var recoveredWalletPtr: UnsafeMutableRawPointer?
         /// True when the file opened only with the legacy password.
         var openedWithLegacyPassword = false
+        /// True when wallet2 made the wallet from `wallet` in this call.
+        var madeFromCredentials = false
 
         if walletExists {
+            // A re-key that a crash stopped left a backup: finish or undo it
+            // before wallet2 reads the files.
+            if let cWalletPassword {
+                WalletFileRekey.recoverInterruptedRekey(files: walletFiles, password: cWalletPassword, networkType: networkType, walletManager: walletManagerPointer)
+            }
+
+            // The address the file must open to. When the caller keeps none
+            // yet, the credentials give it. Read before the file opens:
+            // wallet2 runs one wallet at a time.
+            let fileAddressCheck = expectedPrimaryAddress ?? addressFromCredentials()
+
             // Each try with the wrong password fails in load_keys, before
             // the cache loads, and writes nothing: closeWallet(store: false)
             // and wallet2's own close skip the store of a wallet whose open
             // failed.
             var openStatus: Int32 = 1
-            for candidate in passwordCandidates() {
+            for candidate in try passwordCandidates() {
                 if let failedPtr = recoveredWalletPtr {
                     MONERO_WalletManager_closeWallet(walletManagerPointer, failedPtr, false)
                     recoveredWalletPtr = nil
@@ -203,6 +237,21 @@ class MoneroCore {
                 NSLog("[MoneroCore] Wallet opened with the \(openedWithLegacyPassword ? "legacy" : "wallet") password")
             }
 
+            // A file that opens to another primary address than the caller
+            // keeps is not this wallet's file (another app can write the
+            // container). Never use it: it goes aside and the wallet is
+            // made again from its credentials, as for an unreadable file.
+            if openStatus == 0, let expectedPrimaryAddress = fileAddressCheck, let openedPtr = recoveredWalletPtr {
+                let opened = stringFromCString(MONERO_Wallet_address(openedPtr, 0, 0)) ?? ""
+                if opened != expectedPrimaryAddress {
+                    NSLog("[MoneroCore] ERROR the wallet file opens to another address than this wallet's: not using it")
+                    logger?.error("Wallet file opens to another address than this wallet's: not using it")
+                    MONERO_WalletManager_closeWallet(walletManagerPointer, openedPtr, false)
+                    recoveredWalletPtr = nil
+                    openStatus = 1
+                }
+            }
+
             // wallet2's openWallet returns a non-null Wallet even when the
             // `.keys` file failed to load or decrypt — the error lives in
             // status() and the account keys stay default-constructed (all
@@ -212,8 +261,8 @@ class MoneroCore {
             // the broken object, move the unreadable files aside, and
             // re-derive the wallet from the credentials — same keys, at
             // worst a rescan. The old files stay on disk: their cache holds
-            // the per-tx keys, and wallet2 encrypts the cache with a key
-            // from the view key, not with the password.
+            // the per-tx keys (wallet2 encrypts it with a key from the
+            // password the file opened with).
             var canRecreate: Bool {
                 if case .trezor = wallet { return false }
                 return true
@@ -236,9 +285,11 @@ class MoneroCore {
                 try FileManager.default.createDirectory(at: walletDir, withIntermediateDirectories: true)
 
                 openedWithLegacyPassword = false
+                madeFromCredentials = true
                 recoveredWalletPtr = try createWalletFromCredentials()
             }
         } else {
+            madeFromCredentials = true
             recoveredWalletPtr = try createWalletFromCredentials()
         }
 
@@ -279,13 +330,30 @@ class MoneroCore {
                 MONERO_WalletManager_closeWallet(walletManagerPointer, walletPtr, false)
                 throw MoneroCoreError.walletStatusError("Wallet keys failed to load")
             }
+            if madeFromCredentials { credentialsPrimaryAddress = primary }
         }
 
         walletOpenedCleanly = walletStatus == 0
 
-        if openedWithLegacyPassword, walletOpenedCleanly {
-            migrateToWalletPassword(walletPtr: walletPtr)
+        var usesPassword = !openedWithLegacyPassword
+        if openedWithLegacyPassword, walletOpenedCleanly, migrate {
+            switch migrateToWalletPassword(walletPtr: walletPtr) {
+            case .rekeyed:
+                usesPassword = true
+            case .notStarted:
+                break
+            case .reverted:
+                // The object can hold keys under the new password while the
+                // files are back under the legacy one: a store through it
+                // would write a cache that neither password opens. Open the
+                // files again.
+                MONERO_WalletManager_closeWallet(walletManagerPointer, walletPtr, false)
+                walletOpenedCleanly = false
+                try openWallet(migrate: false)
+                return
+            }
         }
+        walletFileUsesPassword = usesPassword
 
         // Set wallet pointer immediately after recovery — address derivation
         // only needs the wallet2 object, not a daemon connection.
@@ -301,21 +369,30 @@ class MoneroCore {
     }
 
     /// The passwords to try on an existing `.keys` file, in order. The one
-    /// that `verifyWalletPassword` accepts comes alone. When none passes the
-    /// check, both come, current first, and the real open decides.
-    private func passwordCandidates() -> [(password: UnsafeMutablePointer<CChar>, isLegacy: Bool)] {
+    /// that wallet2's password check accepts comes alone. When none passes
+    /// the check, all come, current first, and the real open decides.
+    /// Throws, and writes nothing, when the file is gone or cannot be read
+    /// (its folder was removed while this Kit opened it): that is no answer
+    /// about the password, so it must not lead to the move aside and the
+    /// re-make below. A later start tries again.
+    private func passwordCandidates() throws -> [(password: UnsafeMutablePointer<CChar>, isLegacy: Bool)] {
         guard let cWalletPassword else { return [] }
         var candidates = [(password: cWalletPassword, isLegacy: false)]
         if let cLegacyWalletPassword {
             candidates.append((password: cLegacyWalletPassword, isLegacy: true))
         }
-        guard candidates.count > 1, let walletManagerPointer, let keysPath = keysFilePath else { return candidates }
-        // no_spend_key: a view-only or device wallet stores no spend key, and
-        // the view key alone proves the password decrypted the file.
-        if let verified = candidates.first(where: {
-            MONERO_WalletManager_verifyWalletPassword(walletManagerPointer, keysPath, $0.password, true, 1)
-        }) {
-            return [verified]
+        guard let walletManagerPointer, let keysPath = keysFilePath else { return candidates }
+        for candidate in candidates {
+            switch WalletFileRekey.checkPassword(candidate.password, keysPath: keysPath, walletManager: walletManagerPointer) {
+            case .opens:
+                return [candidate]
+            case .doesNotOpen:
+                continue
+            case .unreadable:
+                NSLog("[MoneroCore] ERROR the wallet file could not be read: not opening it now")
+                logger?.error("Wallet file could not be read: not opening it now")
+                throw MoneroCoreError.walletStatusError("Wallet keys failed to load")
+            }
         }
         return candidates
     }
@@ -324,35 +401,28 @@ class MoneroCore {
         cWalletPath.map { String(cString: $0) + ".keys" }
     }
 
-    /// Re-encrypt the `.keys` file of a wallet that opened with the legacy
-    /// password under `cWalletPassword`. wallet2's change_password writes
-    /// the new `.keys` file to `wallet.keys.new` and renames it over the old
-    /// one, so the file on disk is always the old one or the new one. The
-    /// cache file keeps its own key (from the view key), so the per-tx keys
-    /// in it are untouched. The caller must hold the new password somewhere
-    /// safe before this runs. On any failure the wallet stays open with the
-    /// legacy password, nothing is deleted, and the next open tries again.
-    private func migrateToWalletPassword(walletPtr: UnsafeMutableRawPointer) {
-        guard let cWalletPassword, let walletManagerPointer, let keysPath = keysFilePath else { return }
+    private var walletFiles: WalletFileRekey.Files {
+        WalletFileRekey.Files(walletPath: cWalletPath.map { String(cString: $0) } ?? "")
+    }
 
-        let changed = MONERO_Wallet_setPassword(walletPtr, cWalletPassword)
-        let status = MONERO_Wallet_status(walletPtr)
-        if !changed || status != 0 {
-            let msg = stringFromCString(MONERO_Wallet_errorString(walletPtr)) ?? "unknown"
-            NSLog("[MoneroCore] Wallet password migration failed (status=\(status)): \(msg); the legacy password still opens it, next open tries again")
-            logger?.error("Wallet password migration failed (status=\(status)): \(msg)")
-            // The error status the failed change left is cleared by
-            // MONERO_Wallet_init in connectDaemon(), before the status poll
-            // starts. Nothing else is written here.
-            return
-        }
-
-        let newOpens = MONERO_WalletManager_verifyWalletPassword(walletManagerPointer, keysPath, cWalletPassword, true, 1)
-        let legacyOpens = cLegacyWalletPassword.map {
-            MONERO_WalletManager_verifyWalletPassword(walletManagerPointer, keysPath, $0, true, 1)
-        } ?? false
-        NSLog("[MoneroCore] Wallet password migration done (new password opens: \(newOpens), legacy opens: \(legacyOpens))")
-        logger?.info("Wallet password migration done (new password opens: \(newOpens), legacy opens: \(legacyOpens))")
+    /// Re-encrypt the files of a wallet that opened with the legacy
+    /// password under `cWalletPassword` (see `WalletFileRekey`: the cache
+    /// key comes from the password too, so wallet2 rewrites the keys file
+    /// and the cache, and a backup covers a crash between the two). The
+    /// caller must hold the new password somewhere safe before this runs.
+    /// On failure nothing is lost: the legacy password still opens the
+    /// files, and the next open tries again.
+    private func migrateToWalletPassword(walletPtr: UnsafeMutableRawPointer) -> WalletFileRekey.Outcome {
+        guard let cWalletPassword, let cLegacyWalletPassword, let walletManagerPointer else { return .notStarted }
+        let outcome = WalletFileRekey.rekey(
+            walletPtr: walletPtr,
+            files: walletFiles,
+            password: cWalletPassword,
+            legacyPassword: cLegacyWalletPassword,
+            walletManager: walletManagerPointer
+        )
+        logger?.info("Wallet password migration: \(outcome)")
+        return outcome
     }
 
     /// Rename an unreadable wallet directory to `<name>.unreadable-<time>`
@@ -373,11 +443,54 @@ class MoneroCore {
         try fm.moveItem(at: walletDirectory, to: target)
     }
 
-    /// Create the wallet2 files at `cWalletPath` from the in-memory
+    /// The primary address of a wallet made from the credentials alone,
+    /// cached in `credentialsPrimaryAddress`. For a seed, wallet2 makes the
+    /// wallet with the same call that makes the real one, so the address is
+    /// the one the seed opens to. The path is empty: wallet2 then keeps the
+    /// wallet in memory and writes no keys file, cache or address file
+    /// (wallet2::generate stores only to a named path). The password is a
+    /// random one, zeroed after use, never the wallet's own. Nil for a
+    /// hardware wallet, or when wallet2 fails. Call while no other wallet is
+    /// open: wallet2 runs one at a time.
+    func addressFromCredentials() -> String? {
+        if let credentialsPrimaryAddress { return credentialsPrimaryAddress }
+        switch wallet {
+        case .watch, .trezor:
+            return nil
+        case let .bip39(seed, _), let .legacy(seed, _), let .polyseed(seed, _):
+            guard !seed.isEmpty else { return nil }
+        }
+        guard let walletManagerPointer else { return nil }
+        var random = SystemRandomNumberGenerator()
+        let hex = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &random)) }.joined()
+        guard let password = strdup(hex) else { return nil }
+        defer {
+            memset(password, 0, strlen(password))
+            free(password)
+        }
+        let made = try? "".withCString { try createWalletFromCredentials(at: $0, password: UnsafePointer(password)) }
+        guard let ptr = made ?? nil else {
+            NSLog("[MoneroCore] The address check could not make a wallet from the credentials")
+            return nil
+        }
+        let status = MONERO_Wallet_status(ptr)
+        let address = stringFromCString(MONERO_Wallet_address(ptr, 0, 0)) ?? ""
+        MONERO_WalletManager_closeWallet(walletManagerPointer, ptr, false)
+        guard status == 0, !address.isEmpty, !NullKeyAddress.isNullKey(address) else {
+            NSLog("[MoneroCore] The address check could not read an address from the credentials (status=\(status))")
+            return nil
+        }
+        credentialsPrimaryAddress = address
+        return address
+    }
+
+    /// Create the wallet2 files at `path` (default `cWalletPath`) with
+    /// `password` (default `cWalletPassword`) from the in-memory
     /// credentials. Callable only while `wallet` still holds them (before
     /// `wallet.clear()` runs at the end of a successful open).
-    private func createWalletFromCredentials() throws -> UnsafeMutableRawPointer? {
-        guard let walletManagerPointer, let cWalletPath else { return nil }
+    private func createWalletFromCredentials(at path: UnsafePointer<CChar>? = nil, password: UnsafePointer<CChar>? = nil) throws -> UnsafeMutableRawPointer? {
+        guard let walletManagerPointer, let cWalletPath = path ?? UnsafePointer(cWalletPath) else { return nil }
+        let cWalletPassword = password ?? UnsafePointer(self.cWalletPassword)
 
         var recoveredWalletPtr: UnsafeMutableRawPointer?
 
@@ -591,6 +704,21 @@ class MoneroCore {
     }
 
     private func fetchSubaddresses(walletPointer: UnsafeMutableRawPointer) {
+        let fetchedAddresses = walletSubaddresses(walletPointer: walletPointer)
+
+        // Don't propagate if C++ returned no valid addresses — it's not ready yet
+        guard !fetchedAddresses.isEmpty else { return }
+        subAddresses = fetchedAddresses
+    }
+
+    /// The open wallet's subaddresses as wallet2 derives them. Empty when
+    /// no wallet is open. Call on the lifecycle queue.
+    func walletSubaddresses() -> [SubAddress] {
+        guard let walletPointer else { return [] }
+        return walletSubaddresses(walletPointer: walletPointer)
+    }
+
+    private func walletSubaddresses(walletPointer: UnsafeMutableRawPointer) -> [SubAddress] {
         var fetchedAddresses: [SubAddress] = []
         let count = MONERO_Wallet_numSubaddresses(walletPointer, account)
 
@@ -604,10 +732,7 @@ class MoneroCore {
                 fetchedAddresses.append(.init(address: address, index: i, label: label))
             }
         }
-
-        // Don't propagate if C++ returned no valid addresses — it's not ready yet
-        guard !fetchedAddresses.isEmpty else { return }
-        subAddresses = fetchedAddresses
+        return fetchedAddresses
     }
 
     private func fetchTransactions(walletPointer: UnsafeMutableRawPointer, skipNotes: Bool = false) {
@@ -691,6 +816,15 @@ class MoneroCore {
 
     private func startCore() {
         guard walletPointer == nil else { return }
+        // wallet2 runs one wallet at a time: wait for a re-key of another
+        // wallet's files to end (`Kit.rekeyWalletFile`).
+        if !holdsFileGate {
+            WalletFileGate.shared.beginWalletOpen()
+            holdsFileGate = true
+        }
+        defer {
+            if walletPointer == nil { releaseFileGate() }
+        }
         do {
             try openWallet()
 
@@ -747,6 +881,13 @@ class MoneroCore {
         NSLog("[MoneroCore] closeWallet returned after %.0fms (stored=\(stored))", ms)
         walletPointer = nil
         walletOpenedCleanly = false
+        releaseFileGate()
+    }
+
+    private func releaseFileGate() {
+        guard holdsFileGate else { return }
+        holdsFileGate = false
+        WalletFileGate.shared.endWalletOpen()
     }
 
     private func startWalletServices() {

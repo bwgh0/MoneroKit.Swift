@@ -29,6 +29,16 @@ public class Kit {
 
     public weak var delegate: MoneroKitDelegate?
 
+    /// The primary address the caller keeps outside the wallet files.
+    private let expectedPrimaryAddress: String?
+    /// The addresses wallet2 derived in this session, by subaddress index.
+    /// GRDB rows sit in the app container, where another app could rewrite
+    /// them, so an address row is served only when it matches.
+    private let walletAddressLock = NSLock()
+    private var walletAddresses: [Int: String] = [:]
+    private var walletFileKeyed = false
+    private var credentialsAddress: String?
+
     /// Shortest `walletPassword` the kit accepts: 32 bytes of randomness as
     /// hex is 64 characters; 32 leaves room for other encodings of at least
     /// 128 bits.
@@ -43,11 +53,26 @@ public class Kit {
     ///     build, encrypted with `walletId`, opens with that and is re-keyed
     ///     to this password; if that fails, it stays as it was and the next
     ///     open tries again.
-    public init(wallet: MoneroWallet, account: UInt32, restoreHeight: UInt64 = 0, walletId: String, walletPassword: String, node: Node, networkType: NetworkType = .mainnet, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32? = nil) throws {
+    ///   - allowLegacyPassword: False once the caller knows the file was
+    ///     re-keyed. Then a file that opens only with `walletId` was put
+    ///     there by someone else: it is moved aside and the wallet is made
+    ///     again from `wallet`.
+    ///   - expectedPrimaryAddress: The wallet's primary address, kept outside
+    ///     the wallet files (for example in the Keychain). A file that opens
+    ///     to another address is moved aside the same way (a hardware wallet
+    ///     fails to open instead). Until the wallet opens, the address getters
+    ///     return this address, never a stored row. Nil when not known yet.
+    public init(wallet: MoneroWallet, account: UInt32, restoreHeight: UInt64 = 0, walletId: String, walletPassword: String, allowLegacyPassword: Bool = true, expectedPrimaryAddress: String? = nil, node: Node, networkType: NetworkType = .mainnet, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32? = nil) throws {
         // Fail closed: never encrypt the spend key with a short or derived value.
         guard walletPassword.utf8.count >= Self.minimumWalletPasswordLength, walletPassword != walletId else {
             throw MoneroKitError.weakWalletPassword
         }
+        var expectedPrimaryAddress = expectedPrimaryAddress.flatMap { $0.isEmpty || NullKeyAddress.isNullKey($0) ? nil : $0 }
+        // A view-only wallet's credentials hold its address.
+        if expectedPrimaryAddress == nil, case let .watch(address, _) = wallet, !address.isEmpty {
+            expectedPrimaryAddress = address
+        }
+        self.expectedPrimaryAddress = expectedPrimaryAddress
 
         let baseDirectoryName = "MoneroKit/\(walletId)/network_\(networkType.rawValue)"
         let baseDirectoryUrl = try FileHandler.directoryURL(for: baseDirectoryName)
@@ -77,7 +102,8 @@ public class Kit {
             account: account,
             walletPath: walletPath,
             walletPassword: walletPassword,
-            legacyWalletPassword: walletId,
+            legacyWalletPassword: allowLegacyPassword ? walletId : nil,
+            expectedPrimaryAddress: expectedPrimaryAddress,
             node: node,
             restoreHeight: restoreHeight,
             networkType: networkType,
@@ -99,6 +125,8 @@ public class Kit {
                 // null-key row; the runtime populates the real address after
                 // `start()` instead.
                 if !primaryAddress.isEmpty, !NullKeyAddress.isNullKey(primaryAddress) {
+                    // Derived from `wallet`, not from the files: trusted.
+                    rememberWalletAddresses([(0, primaryAddress)], replacing: false)
                     storage.add(subAddress: SubAddress(address: primaryAddress, index: 0))
                 }
             } catch {
@@ -165,17 +193,93 @@ public class Kit {
     // "address unavailable" instead.
 
     /// Highest-index address with no incoming transactions, or the primary
-    /// address when every stored address has been used.
+    /// address when every stored address has been used. A stored row counts
+    /// only when wallet2 derived the same address for its index.
     public var receiveAddress: String {
-        let candidate = storage.getLastUnusedAddress()?.address ?? storage.getAddress(index: 0)?.address
-        guard let address = candidate, !NullKeyAddress.isNullKey(address) else { return "" }
-        return address
+        if let unused = storage.getLastUnusedAddress(), let address = walletAddress(index: unused.index),
+           address == unused.address {
+            return address
+        }
+        return primaryAddress
     }
 
-    /// Primary address (index 0) - from storage (pre-computed)
+    /// Primary address (index 0): the one wallet2 derived in this session,
+    /// else `expectedPrimaryAddress` until the wallet opens. Never a stored
+    /// row. Empty when neither is known.
     public var primaryAddress: String {
-        guard let address = storage.getAddress(index: 0)?.address, !NullKeyAddress.isNullKey(address) else { return "" }
-        return address
+        if let address = walletAddress(index: 0) { return address }
+        return expectedPrimaryAddress ?? ""
+    }
+
+    /// The primary address wallet2 derived from the file in this session.
+    /// Empty before the wallet opens. Unlike `primaryAddress`, never the
+    /// caller's expected address: save this one.
+    public var openedPrimaryAddress: String {
+        walletAddress(index: 0) ?? ""
+    }
+
+    /// True once the wallet opened and its files open with `walletPassword`
+    /// only: they were made with it, or re-keyed to it in this session.
+    /// False before the wallet opens, and while a re-key has not happened.
+    public var walletFileUsesWalletPassword: Bool {
+        walletAddressLock.withLock { walletFileKeyed }
+    }
+
+    /// True once the wallet opened to the primary address that its
+    /// credentials give (a view-only wallet's own address, or the one
+    /// wallet2 makes from the seed), so the address does not come from the
+    /// files alone. False before the wallet opens, for a hardware wallet,
+    /// and when the kit did not make that address in this session (the
+    /// caller passed `expectedPrimaryAddress`, which the file then matched).
+    public var openedAddressMatchesCredentials: Bool {
+        let opened = openedPrimaryAddress
+        return !opened.isEmpty && walletAddressLock.withLock { credentialsAddress } == opened
+    }
+
+    private func noteWalletFileKeyed() {
+        let open = moneroCore.getWalletPointer() != nil
+        let keyed = open && moneroCore.walletFileUsesPassword
+        let fromCredentials = open ? moneroCore.credentialsPrimaryAddress : nil
+        walletAddressLock.withLock {
+            walletFileKeyed = keyed
+            credentialsAddress = fromCredentials
+        }
+    }
+
+    private func walletAddress(index: Int) -> String? {
+        walletAddressLock.withLock { walletAddresses[index] }
+    }
+
+    /// Remember what wallet2 derived. `replacing` drops indices it did not
+    /// list (a new list from wallet2), else they are added.
+    private func rememberWalletAddresses(_ addresses: [(index: Int, address: String)], replacing: Bool) {
+        let valid = addresses.filter { !$0.address.isEmpty && !NullKeyAddress.isNullKey($0.address) }
+        guard !valid.isEmpty else { return }
+        walletAddressLock.withLock {
+            if replacing { walletAddresses = [:] }
+            for entry in valid { walletAddresses[entry.index] = entry.address }
+        }
+    }
+
+    /// Read wallet2's own subaddress list into `walletAddresses`, and write
+    /// it to storage when a stored row disagrees with it or is missing.
+    /// Call on `lifecycleQueue` after the wallet opened.
+    private func adoptWalletAddresses() {
+        let fromWallet = moneroCore.walletSubaddresses()
+        guard !fromWallet.isEmpty else { return }
+        rememberWalletAddresses(fromWallet.map { ($0.index, $0.address) }, replacing: true)
+        let stored = storage.getAllAddresses()
+        let storedIndices = Set(stored.map(\.index))
+        let storedMatches = stored.allSatisfy { walletAddress(index: $0.index) == $0.address }
+            && fromWallet.allSatisfy { storedIndices.contains($0.index) }
+        if !storedMatches {
+            NSLog("[Kit] stored address rows differ from the wallet: rewriting them")
+            let rows = SubAddress.carryingCounts(
+                fromWallet.map { SubAddress(address: $0.address, index: $0.index, label: $0.label) },
+                from: stored.filter { walletAddress(index: $0.index) == $0.address }
+            )
+            storage.update(subAddresses: rows)
+        }
     }
 
     /// Primary address directly from wallet2 runtime - use for light wallet mode
@@ -210,7 +314,17 @@ public class Kit {
     private func enrichedAddresses() -> [SubAddress] {
         // Filter on read as well as write: rows poisoned with the null-key
         // address by an older release must not resurface after upgrade.
-        let addresses = storage.getAllAddresses().filter { !NullKeyAddress.isNullKey($0.address) }
+        // Only rows wallet2 derived in this session count. Before the wallet
+        // opens, only the expected primary address shows.
+        var addresses = storage.getAllAddresses().filter { !NullKeyAddress.isNullKey($0.address) && walletAddress(index: $0.index) == $0.address }
+        if addresses.isEmpty, walletAddress(index: 0) == nil, let expectedPrimaryAddress {
+            let stored = storage.getAddress(index: 0)
+            addresses = [SubAddress(
+                address: expectedPrimaryAddress,
+                index: 0,
+                transactionsCount: stored?.address == expectedPrimaryAddress ? stored?.transactionsCount ?? 0 : 0
+            )]
+        }
         for addr in addresses {
             addr.label = moneroCore.getSubaddressLabel(index: addr.index)
         }
@@ -271,23 +385,17 @@ public class Kit {
             // Phase 1: Create/recover wallet object (fast, no network)
             moneroCore.prepare()
 
-            // Derive address immediately — wallet pointer is set, no daemon needed
-            let currentAddresses = storage.getAllAddresses()
-            let hasIndex0 = currentAddresses.contains { $0.index == 0 && !$0.address.isEmpty }
-            NSLog("[Kit] _start: hasIndex0=%d, currentAddresses=%d", hasIndex0 ? 1 : 0, currentAddresses.count)
-            if !hasIndex0 {
-                let primaryAddress = moneroCore.address(index: 0)
-                NSLog("[Kit] _start: derived address len=%d", primaryAddress.count)
-                if !primaryAddress.isEmpty {
-                    storage.add(subAddress: SubAddress(address: primaryAddress, index: 0))
-                    let allAddrs = enrichedAddresses()
-                    NSLog("[Kit] _start: stored, now %d addrs. Notifying delegate.", allAddrs.count)
-                    delegate?.subAddressesUpdated(subaddresses: allAddrs)
-                }
-            } else {
-                // Existing addresses on cold start — fire delegate so UI picks up labels
-                // from wallet2's cache (GRDB doesn't persist labels).
-                delegate?.subAddressesUpdated(subaddresses: enrichedAddresses())
+            // Addresses come from wallet2 at once — wallet pointer is set,
+            // no daemon needed. Stored rows that wallet2 does not confirm
+            // are rewritten from its list.
+            noteWalletFileKeyed()
+            adoptWalletAddresses()
+            let addresses = enrichedAddresses()
+            NSLog("[Kit] _start: %d addresses from the wallet. Notifying delegate.", addresses.count)
+            if !addresses.isEmpty {
+                // Fire the delegate so the UI picks up labels from wallet2's
+                // cache (GRDB doesn't persist labels).
+                delegate?.subAddressesUpdated(subaddresses: addresses)
             }
 
             // Phase 2: Connect to daemon (slow — network roundtrip)
@@ -355,6 +463,8 @@ public class Kit {
                 started = true
                 _ = KitManager.shared.checkAndGetInitialState(kitId: kitId)
                 moneroCore.prepare()
+                noteWalletFileKeyed()
+                rememberWalletAddresses(moneroCore.walletSubaddresses().map { ($0.index, $0.address) }, replacing: true)
                 continuation.resume()
             }
         }
@@ -532,6 +642,7 @@ public class Kit {
         }
 
         let newSubAddress = SubAddress(address: result.address, index: result.index, label: label)
+        rememberWalletAddresses([(result.index, result.address)], replacing: false)
         storage.add(subAddress: newSubAddress)
         delegate?.subAddressesUpdated(subaddresses: enrichedAddresses())
 
@@ -644,6 +755,7 @@ extension Kit: MoneroCoreDelegate {
             // Must keep at least the primary address created on Kit initialization
             return
         }
+        rememberWalletAddresses(subAddresses.map { ($0.index, $0.address) }, replacing: true)
         storage.update(subAddresses: subAddresses)
         delegate?.subAddressesUpdated(subaddresses: subAddresses)
     }
@@ -665,9 +777,9 @@ extension Kit: MoneroCoreDelegate {
 
             if type == .incoming,
                let subAddressIndex = transaction.subaddrIndices.first,
-               let address = storage.getAddress(index: subAddressIndex)
+               let address = walletAddress(index: subAddressIndex)
             {
-                recipientAddress = address.address
+                recipientAddress = address
             }
 
             return Transaction(

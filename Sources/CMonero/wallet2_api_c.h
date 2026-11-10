@@ -956,6 +956,8 @@ extern ADDAPI bool MONERO_WalletManager_closeWallet(void* wm_ptr, void* wallet_p
 extern ADDAPI bool MONERO_WalletManager_walletExists(void* wm_ptr, const char* path);
 //     virtual bool verifyWalletPassword(const std::string &keys_file_name, const std::string &password, bool no_spend_key, uint64_t kdf_rounds = 1) const = 0;
 extern ADDAPI bool MONERO_WalletManager_verifyWalletPassword(void* wm_ptr, const char* keys_file_name, const char* password, bool no_spend_key, uint64_t kdf_rounds);
+// 1: the password opens the file. 0: it does not. -1: wallet2 threw (file gone, unreadable or unparsable). Never aborts.
+extern ADDAPI int MONERO_WalletManager_checkWalletPassword(void* wm_ptr, const char* keys_file_name, const char* password, bool no_spend_key, uint64_t kdf_rounds);
 //     virtual bool queryWalletDevice(Wallet::Device& device_type, const std::string &keys_file_name, const std::string &password, uint64_t kdf_rounds = 1) const = 0;
 extern ADDAPI int MONERO_WalletManager_queryWalletDevice(void* wm_ptr, const char* keys_file_name, const char* password, uint64_t kdf_rounds);
 //     virtual std::vector<std::string> findWallets(const std::string &path) = 0;
