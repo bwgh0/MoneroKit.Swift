@@ -551,6 +551,64 @@ final class WalletPasswordTests: XCTestCase {
         await watch.stopAsync()
     }
 
+    /// The address check makes the seed's wallet in memory: no file appears
+    /// in the container or the working directory, for each seed type, and
+    /// the address is the one the seed opens to.
+    func testAddressFromTheSeedWritesNoFile() throws {
+        let legacy = try LegacyLanguageAddressTests.vector("English")
+        let polyseed = LegacyLanguageAddressTests.polyseedEnglish
+        let bip39Address = try XCTUnwrap(openAndClose(bip39(""), path: try walletPath("bip39-real"), password: secret))
+        let wallets: [(String, MoneroWallet, String)] = [
+            ("bip39", bip39(""), bip39Address),
+            ("legacy", .legacy(seed: legacy.words, passphrase: ""), legacy.address),
+            ("polyseed", .polyseed(seed: polyseed.words, passphrase: ""), polyseed.address)
+        ]
+        let cwd = FileManager.default.currentDirectoryPath
+        for (name, wallet, expected) in wallets {
+            let path = try walletPath(name)
+            let folder = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            let before = filesInContainer()
+            let check = core(wallet, path: path, password: secret)
+            let start = Date()
+            XCTAssertEqual(check.addressFromCredentials(), expected, name)
+            print("[WalletPasswordTests] \(name) address check: \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+            XCTAssertEqual(filesInContainer().subtracting(before), [], "\(name): the address check left a file")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [], "\(name): a file at the wallet path")
+            for leftover in [".keys", ".address.txt", "wallet.keys"] {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent(leftover)),
+                               "\(name): \(leftover) in the working directory")
+            }
+            XCTAssertEqual(check.credentialsPrimaryAddress, expected, name)
+        }
+    }
+
+    /// The files the address check could leave: every file in this test's
+    /// folder (the wallet paths are in it), and each wallet2 file (`.keys`,
+    /// `.address.txt`) in the temporary folder, Documents, Application
+    /// Support and the working directory. Other processes of the simulator
+    /// write to its shared temporary folder, so only wallet2 names count
+    /// there.
+    private func filesInContainer() -> Set<String> {
+        let fm = FileManager.default
+        func files(under root: String, where keep: (String) -> Bool) -> Set<String> {
+            var found: Set<String> = []
+            for case let item as String in fm.enumerator(atPath: root) ?? FileManager.DirectoryEnumerator() {
+                var isDir: ObjCBool = false
+                let path = (root as NSString).appendingPathComponent(item)
+                if keep(path), fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue { found.insert(path) }
+            }
+            return found
+        }
+        var roots = [fm.temporaryDirectory.path, fm.currentDirectoryPath]
+        roots += [FileManager.SearchPathDirectory.documentDirectory, .applicationSupportDirectory]
+            .compactMap { fm.urls(for: $0, in: .userDomainMask).first?.path }
+        var found = files(under: tempDir.path) { _ in true }
+        for root in roots {
+            found.formUnion(files(under: root) { $0.hasSuffix(".keys") || $0.hasSuffix(".address.txt") })
+        }
+        return found
+    }
+
     /// The secret view key of the wallet file at `path` (opens with `secret`).
     private func viewKeyOf(path: String) -> String? {
         let manager = MONERO_WalletManagerFactory_getWalletManager()

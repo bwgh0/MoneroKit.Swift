@@ -435,12 +435,15 @@ class MoneroCore {
     }
 
     /// The primary address of a wallet made from the credentials alone,
-    /// cached in `credentialsPrimaryAddress`. For a seed, wallet2 makes a
-    /// throwaway wallet in a new temporary folder, which is removed again:
-    /// the same call that makes the real wallet, so the address is the one
-    /// the seed opens to. Nil for a hardware wallet, or when wallet2 fails.
-    /// Call while no other wallet is open: wallet2 runs one at a time.
-    private func addressFromCredentials() -> String? {
+    /// cached in `credentialsPrimaryAddress`. For a seed, wallet2 makes the
+    /// wallet with the same call that makes the real one, so the address is
+    /// the one the seed opens to. The path is empty: wallet2 then keeps the
+    /// wallet in memory and writes no keys file, cache or address file
+    /// (wallet2::generate stores only to a named path). The password is a
+    /// random one, zeroed after use, never the wallet's own. Nil for a
+    /// hardware wallet, or when wallet2 fails. Call while no other wallet is
+    /// open: wallet2 runs one at a time.
+    func addressFromCredentials() -> String? {
         if let credentialsPrimaryAddress { return credentialsPrimaryAddress }
         switch wallet {
         case .watch, .trezor:
@@ -449,13 +452,15 @@ class MoneroCore {
             guard !seed.isEmpty else { return nil }
         }
         guard let walletManagerPointer else { return nil }
-        let fm = FileManager.default
-        let folder = fm.temporaryDirectory.appendingPathComponent("moneroone-address-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: folder) }
-        guard (try? fm.createDirectory(at: folder, withIntermediateDirectories: true)) != nil,
-              let path = strdup((folder.appendingPathComponent("wallet").path as NSString).utf8String) else { return nil }
-        defer { free(path) }
-        guard let ptr = try? createWalletFromCredentials(at: path) else {
+        var random = SystemRandomNumberGenerator()
+        let hex = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &random)) }.joined()
+        guard let password = strdup(hex) else { return nil }
+        defer {
+            memset(password, 0, strlen(password))
+            free(password)
+        }
+        let made = try? "".withCString { try createWalletFromCredentials(at: $0, password: UnsafePointer(password)) }
+        guard let ptr = made ?? nil else {
             NSLog("[MoneroCore] The address check could not make a wallet from the credentials")
             return nil
         }
@@ -470,11 +475,13 @@ class MoneroCore {
         return address
     }
 
-    /// Create the wallet2 files at `path` (default `cWalletPath`) from the
-    /// in-memory credentials. Callable only while `wallet` still holds them
-    /// (before `wallet.clear()` runs at the end of a successful open).
-    private func createWalletFromCredentials(at path: UnsafePointer<CChar>? = nil) throws -> UnsafeMutableRawPointer? {
+    /// Create the wallet2 files at `path` (default `cWalletPath`) with
+    /// `password` (default `cWalletPassword`) from the in-memory
+    /// credentials. Callable only while `wallet` still holds them (before
+    /// `wallet.clear()` runs at the end of a successful open).
+    private func createWalletFromCredentials(at path: UnsafePointer<CChar>? = nil, password: UnsafePointer<CChar>? = nil) throws -> UnsafeMutableRawPointer? {
         guard let walletManagerPointer, let cWalletPath = path ?? UnsafePointer(cWalletPath) else { return nil }
+        let cWalletPassword = password ?? UnsafePointer(self.cWalletPassword)
 
         var recoveredWalletPtr: UnsafeMutableRawPointer?
 
