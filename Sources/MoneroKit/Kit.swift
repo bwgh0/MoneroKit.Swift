@@ -37,6 +37,7 @@ public class Kit {
     private let walletAddressLock = NSLock()
     private var walletAddresses: [Int: String] = [:]
     private var walletFileKeyed = false
+    private var credentialsAddress: String?
 
     /// Shortest `walletPassword` the kit accepts: 32 bytes of randomness as
     /// hex is 64 characters; 32 leaves room for other encodings of at least
@@ -224,9 +225,25 @@ public class Kit {
         walletAddressLock.withLock { walletFileKeyed }
     }
 
+    /// True once the wallet opened to the primary address that its
+    /// credentials give (a view-only wallet's own address, or the one
+    /// wallet2 makes from the seed), so the address does not come from the
+    /// files alone. False before the wallet opens, for a hardware wallet,
+    /// and when the kit did not make that address in this session (the
+    /// caller passed `expectedPrimaryAddress`, which the file then matched).
+    public var openedAddressMatchesCredentials: Bool {
+        let opened = openedPrimaryAddress
+        return !opened.isEmpty && walletAddressLock.withLock { credentialsAddress } == opened
+    }
+
     private func noteWalletFileKeyed() {
-        let keyed = moneroCore.getWalletPointer() != nil && moneroCore.walletFileUsesPassword
-        walletAddressLock.withLock { walletFileKeyed = keyed }
+        let open = moneroCore.getWalletPointer() != nil
+        let keyed = open && moneroCore.walletFileUsesPassword
+        let fromCredentials = open ? moneroCore.credentialsPrimaryAddress : nil
+        walletAddressLock.withLock {
+            walletFileKeyed = keyed
+            credentialsAddress = fromCredentials
+        }
     }
 
     private func walletAddress(index: Int) -> String? {

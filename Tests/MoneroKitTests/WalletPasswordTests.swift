@@ -477,6 +477,88 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertEqual(movedAside(path).count, 1, "the planted file was not moved aside")
     }
 
+    // MARK: - Address from the credentials
+
+    /// With no kept address (the first launch of a build that keeps one),
+    /// the Kit makes the address from the seed. A wallet's own file of each
+    /// seed type passes that check and stays where it is.
+    func testKitKeepsTheOwnFileOfEachSeedTypeWithNoKeptAddress() async throws {
+        let wallets: [(String, MoneroWallet)] = [
+            ("bip39", bip39("")),
+            ("legacy English", .legacy(seed: try LegacyLanguageAddressTests.vector("English").words, passphrase: "")),
+            ("legacy German", .legacy(seed: try LegacyLanguageAddressTests.vector("German").words, passphrase: "")),
+            ("polyseed", .polyseed(seed: LegacyLanguageAddressTests.polyseedEnglish.words, passphrase: ""))
+        ]
+        for (name, wallet) in wallets {
+            let id = newWalletId()
+            defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+            let path = try kitWalletPath(id)
+            let address = try makeLegacyWallet(wallet, path: path, legacy: id)
+
+            let kit = try makeKit(wallet, id: id)
+            await kit.prepareOnly()
+            XCTAssertEqual(kit.openedPrimaryAddress, address, name)
+            XCTAssertTrue(kit.openedAddressMatchesCredentials, name)
+            await kit.stopAsync()
+            XCTAssertEqual(movedAside(path), [], "\(name): the wallet's own file was moved aside")
+            XCTAssertTrue(opens(path, secret), name)
+        }
+    }
+
+    /// A file planted before that first launch, which the launch pass
+    /// re-keyed: the address from the seed shows it is another wallet's.
+    func testKitRejectsAPlantedFileWithNoKeptAddress() async throws {
+        let id = newWalletId()
+        defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+        let own = try XCTUnwrap(openAndClose(bip39(""), path: try walletPath("own"), password: secret))
+        let path = try kitWalletPath(id)
+        let planted = try makeLegacyWallet(bip39("planted"), path: path, legacy: id)
+        XCTAssertEqual(try Kit.rekeyWalletFile(walletId: id, walletPassword: secret), .rekeyed(primaryAddress: planted))
+
+        let kit = try makeKit(bip39(""), id: id, allowLegacy: false)
+        await kit.prepareOnly()
+        XCTAssertEqual(kit.openedPrimaryAddress, own, "the planted file was used")
+        XCTAssertTrue(kit.openedAddressMatchesCredentials)
+        await kit.stopAsync()
+        XCTAssertEqual(movedAside(path).count, 1, "the planted file was not moved aside")
+        XCTAssertTrue(opens(path, secret))
+    }
+
+    /// A view-only wallet's credentials hold its address. With a kept
+    /// address the Kit makes none itself, so the flag is the caller's.
+    func testAddressCheckFlagForViewOnlyAndKeptAddresses() async throws {
+        let id = newWalletId()
+        defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+        let own = try XCTUnwrap(openAndClose(bip39(""), path: try walletPath("own"), password: secret))
+        let path = try kitWalletPath(id)
+        _ = try makeLegacyWallet(bip39(""), path: path, legacy: id)
+
+        let kept = try makeKit(bip39(""), id: id, expected: own)
+        await kept.prepareOnly()
+        XCTAssertEqual(kept.openedPrimaryAddress, own)
+        XCTAssertFalse(kept.openedAddressMatchesCredentials)
+        await kept.stopAsync()
+
+        let viewKey = try XCTUnwrap(viewKeyOf(path: path))
+        let watchId = newWalletId()
+        defer { try? FileHandler.remove(for: "MoneroKit/\(watchId)") }
+        _ = try kitWalletPath(watchId)
+        let watch = try makeKit(.watch(address: own, viewKey: viewKey), id: watchId)
+        XCTAssertFalse(watch.openedAddressMatchesCredentials, "true before the open")
+        await watch.prepareOnly()
+        XCTAssertEqual(watch.openedPrimaryAddress, own)
+        XCTAssertTrue(watch.openedAddressMatchesCredentials)
+        await watch.stopAsync()
+    }
+
+    /// The secret view key of the wallet file at `path` (opens with `secret`).
+    private func viewKeyOf(path: String) -> String? {
+        let manager = MONERO_WalletManagerFactory_getWalletManager()
+        guard let ptr = MONERO_WalletManager_openWallet(manager, path, secret, NetworkType.mainnet.rawValue) else { return nil }
+        defer { MONERO_WalletManager_closeWallet(manager, ptr, false) }
+        return stringFromCString(MONERO_Wallet_secretViewKey(ptr))
+    }
+
     /// Address rows in the database are not trusted: only the ones wallet2
     /// derived show.
     func testKitIgnoresStoredAddressRowsTheWalletDidNotDerive() async throws {

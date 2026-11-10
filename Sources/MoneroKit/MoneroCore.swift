@@ -49,6 +49,11 @@ class MoneroCore {
     /// app keeps it in the Keychain). A file that opens to another address
     /// is not this wallet's file and is not used.
     private let expectedPrimaryAddress: String?
+    /// The primary address that `wallet` gives, as wallet2 makes it: a
+    /// view-only wallet's own address, or the address of a wallet made from
+    /// the seed. Nil for a hardware wallet and until known. Set by
+    /// `prepare()` (see `addressFromCredentials()`).
+    private(set) var credentialsPrimaryAddress: String?
     /// True while this core counts as an open wallet in `WalletFileGate`.
     private var holdsFileGate = false
     /// True once the open wallet's files open with `cWalletPassword` and
@@ -129,6 +134,9 @@ class MoneroCore {
         self.wallet = wallet
         self.account = account
         self.expectedPrimaryAddress = expectedPrimaryAddress.flatMap { $0.isEmpty ? nil : $0 }
+        if case let .watch(address, _) = wallet, !address.isEmpty {
+            credentialsPrimaryAddress = address
+        }
         cWalletPath = strdup((walletPath as NSString).utf8String)
         cWalletPassword = strdup((walletPassword as NSString).utf8String)
         if let legacyWalletPassword, legacyWalletPassword != walletPassword {
@@ -192,6 +200,8 @@ class MoneroCore {
         var recoveredWalletPtr: UnsafeMutableRawPointer?
         /// True when the file opened only with the legacy password.
         var openedWithLegacyPassword = false
+        /// True when wallet2 made the wallet from `wallet` in this call.
+        var madeFromCredentials = false
 
         if walletExists {
             // A re-key that a crash stopped left a backup: finish or undo it
@@ -199,6 +209,11 @@ class MoneroCore {
             if let cWalletPassword {
                 WalletFileRekey.recoverInterruptedRekey(files: walletFiles, password: cWalletPassword, networkType: networkType, walletManager: walletManagerPointer)
             }
+
+            // The address the file must open to. When the caller keeps none
+            // yet, the credentials give it. Read before the file opens:
+            // wallet2 runs one wallet at a time.
+            let fileAddressCheck = expectedPrimaryAddress ?? addressFromCredentials()
 
             // Each try with the wrong password fails in load_keys, before
             // the cache loads, and writes nothing: closeWallet(store: false)
@@ -226,7 +241,7 @@ class MoneroCore {
             // keeps is not this wallet's file (another app can write the
             // container). Never use it: it goes aside and the wallet is
             // made again from its credentials, as for an unreadable file.
-            if openStatus == 0, let expectedPrimaryAddress, let openedPtr = recoveredWalletPtr {
+            if openStatus == 0, let expectedPrimaryAddress = fileAddressCheck, let openedPtr = recoveredWalletPtr {
                 let opened = stringFromCString(MONERO_Wallet_address(openedPtr, 0, 0)) ?? ""
                 if opened != expectedPrimaryAddress {
                     NSLog("[MoneroCore] ERROR the wallet file opens to another address than this wallet's: not using it")
@@ -270,9 +285,11 @@ class MoneroCore {
                 try FileManager.default.createDirectory(at: walletDir, withIntermediateDirectories: true)
 
                 openedWithLegacyPassword = false
+                madeFromCredentials = true
                 recoveredWalletPtr = try createWalletFromCredentials()
             }
         } else {
+            madeFromCredentials = true
             recoveredWalletPtr = try createWalletFromCredentials()
         }
 
@@ -313,6 +330,7 @@ class MoneroCore {
                 MONERO_WalletManager_closeWallet(walletManagerPointer, walletPtr, false)
                 throw MoneroCoreError.walletStatusError("Wallet keys failed to load")
             }
+            if madeFromCredentials { credentialsPrimaryAddress = primary }
         }
 
         walletOpenedCleanly = walletStatus == 0
@@ -416,11 +434,47 @@ class MoneroCore {
         try fm.moveItem(at: walletDirectory, to: target)
     }
 
-    /// Create the wallet2 files at `cWalletPath` from the in-memory
-    /// credentials. Callable only while `wallet` still holds them (before
-    /// `wallet.clear()` runs at the end of a successful open).
-    private func createWalletFromCredentials() throws -> UnsafeMutableRawPointer? {
-        guard let walletManagerPointer, let cWalletPath else { return nil }
+    /// The primary address of a wallet made from the credentials alone,
+    /// cached in `credentialsPrimaryAddress`. For a seed, wallet2 makes a
+    /// throwaway wallet in a new temporary folder, which is removed again:
+    /// the same call that makes the real wallet, so the address is the one
+    /// the seed opens to. Nil for a hardware wallet, or when wallet2 fails.
+    /// Call while no other wallet is open: wallet2 runs one at a time.
+    private func addressFromCredentials() -> String? {
+        if let credentialsPrimaryAddress { return credentialsPrimaryAddress }
+        switch wallet {
+        case .watch, .trezor:
+            return nil
+        case let .bip39(seed, _), let .legacy(seed, _), let .polyseed(seed, _):
+            guard !seed.isEmpty else { return nil }
+        }
+        guard let walletManagerPointer else { return nil }
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("moneroone-address-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: folder) }
+        guard (try? fm.createDirectory(at: folder, withIntermediateDirectories: true)) != nil,
+              let path = strdup((folder.appendingPathComponent("wallet").path as NSString).utf8String) else { return nil }
+        defer { free(path) }
+        guard let ptr = try? createWalletFromCredentials(at: path) else {
+            NSLog("[MoneroCore] The address check could not make a wallet from the credentials")
+            return nil
+        }
+        let status = MONERO_Wallet_status(ptr)
+        let address = stringFromCString(MONERO_Wallet_address(ptr, 0, 0)) ?? ""
+        MONERO_WalletManager_closeWallet(walletManagerPointer, ptr, false)
+        guard status == 0, !address.isEmpty, !NullKeyAddress.isNullKey(address) else {
+            NSLog("[MoneroCore] The address check could not read an address from the credentials (status=\(status))")
+            return nil
+        }
+        credentialsPrimaryAddress = address
+        return address
+    }
+
+    /// Create the wallet2 files at `path` (default `cWalletPath`) from the
+    /// in-memory credentials. Callable only while `wallet` still holds them
+    /// (before `wallet.clear()` runs at the end of a successful open).
+    private func createWalletFromCredentials(at path: UnsafePointer<CChar>? = nil) throws -> UnsafeMutableRawPointer? {
+        guard let walletManagerPointer, let cWalletPath = path ?? UnsafePointer(cWalletPath) else { return nil }
 
         var recoveredWalletPtr: UnsafeMutableRawPointer?
 
