@@ -354,6 +354,74 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertThrowsError(try Kit.rekeyWalletFile(walletId: id, walletPassword: id), "the wallet id was taken as the password")
     }
 
+    // MARK: - A file that cannot be read
+
+    /// A `.keys` file removed while a Kit opens it (Reset Sync Data, the
+    /// launch cache sweep) makes wallet2 throw file_read_error. The C shim
+    /// aborted the app on it. Now the check gives a third answer.
+    func testPasswordCheckOfAGoneFileGivesNoAnswerAndNoAbort() {
+        let manager = MONERO_WalletManagerFactory_getWalletManager()
+        let gone = tempDir.appendingPathComponent("gone/wallet.keys").path
+        XCTAssertEqual(MONERO_WalletManager_checkWalletPassword(manager, gone, secret, true, 1), -1)
+        XCTAssertEqual(MONERO_WalletManager_queryWalletDevice(manager, gone, secret, 1), -1)
+        XCTAssertEqual(WalletFileRekey.checkPassword(secret, keysPath: gone, walletManager: manager!), .unreadable)
+
+        // A corrupt file that this process reads is no read error: no
+        // password opens it, and the open makes the wallet again as before.
+        let corrupt = tempDir.appendingPathComponent("corrupt.keys")
+        try? Data("not a keys file".utf8).write(to: corrupt)
+        XCTAssertEqual(MONERO_WalletManager_checkWalletPassword(manager, corrupt.path, secret, true, 1), -1)
+        XCTAssertEqual(WalletFileRekey.checkPassword(secret, keysPath: corrupt.path, walletManager: manager!), .doesNotOpen)
+    }
+
+    /// A file that cannot be read is no wrong password: the open stops with
+    /// an error and moves, re-keys and re-makes nothing (a re-make loses
+    /// the tx keys and notes). A later open uses the file as it was.
+    func testUnreadableWalletFileStopsTheOpenAndTouchesNoFile() throws {
+        for legacy in [nil, legacyId] as [String?] {
+            let path = try walletPath(legacy == nil ? "unreadable-rekeyed" : "unreadable-legacy")
+            let address: String
+            if let legacy {
+                address = try makeLegacyWallet(bip39(""), path: path, legacy: legacy)
+            } else {
+                address = try XCTUnwrap(openAndClose(bip39(""), path: path, password: secret))
+            }
+            let before = try fileBytes(path)
+            XCTAssertEqual(chmod(path + ".keys", 0), 0)
+            defer { chmod(path + ".keys", 0o644) }
+
+            XCTAssertEqual(WalletFileRekey.checkPassword(secret, keysPath: path + ".keys", walletManager: MONERO_WalletManagerFactory_getWalletManager()!), .unreadable)
+            XCTAssertNil(openAndClose(bip39(""), path: path, password: secret, legacy: legacy), "a wallet opened from a file that cannot be read")
+
+            XCTAssertEqual(chmod(path + ".keys", 0o644), 0)
+            XCTAssertEqual(try fileBytes(path), before, "a file was written")
+            XCTAssertEqual(movedAside(path), [], "the file was moved aside")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+            XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacy), address)
+            XCTAssertEqual(movedAside(path), [])
+        }
+    }
+
+    /// A re-key that a crash stopped left a backup. Live files that cannot
+    /// be read give no answer: the backup and the files stay for the next open.
+    func testUnreadableLiveFilesKeepTheRekeyBackup() throws {
+        let path = try walletPath("unreadable-backup")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+        let before = try fileBytes(path)
+        XCTAssertEqual(chmod(path + ".keys", 0), 0)
+        defer { chmod(path + ".keys", 0o644) }
+
+        XCTAssertNil(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupPath(path)), "the backup went")
+
+        XCTAssertEqual(chmod(path + ".keys", 0o644), 0)
+        XCTAssertEqual(try fileBytes(path), before, "a file was written")
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertTrue(opens(path, secret))
+        XCTAssertEqual(movedAside(path), [], "the wallet was made again")
+    }
+
     /// wallet2 runs one wallet at a time: no re-key while a Kit has one open.
     func testRekeyWalletFileWaitsWhileAKitHasAWalletOpen() async throws {
         let openId = newWalletId(), otherId = newWalletId()

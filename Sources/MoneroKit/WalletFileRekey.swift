@@ -19,8 +19,8 @@ public enum WalletFileRekeyResult: Equatable {
     /// The keys live on a hardware device. Opening the file talks to the
     /// device, so it is re-keyed when its Kit opens it.
     case deviceWallet
-    /// Neither password opens the file, or it opens without keys. Nothing
-    /// was written.
+    /// Neither password opens the file, the file cannot be read, or it
+    /// opens without keys. Nothing was written.
     case unreadable
     /// The file opens with the legacy password to another primary address
     /// than `expectedPrimaryAddress`: it is not this wallet's file. Nothing
@@ -107,14 +107,49 @@ enum WalletFileRekey {
         func live(_ name: String) -> URL { directory.appendingPathComponent(name) }
     }
 
+    /// What wallet2 says of one password for a `.keys` file.
+    enum PasswordCheck: Equatable {
+        case opens
+        /// The password does not open the file, or the file is there and
+        /// readable but corrupt, so that no password opens it.
+        case doesNotOpen
+        /// The file is gone or cannot be read. This says nothing about the
+        /// password: a caller writes, moves and re-makes no file on it, and
+        /// an open stops with an error that a later start tries again.
+        case unreadable
+    }
+
+    /// Never aborts: a folder removed while a Kit opens it (Reset Sync
+    /// Data, the launch cache sweep) gives `.unreadable`.
+    static func checkPassword(_ password: UnsafePointer<CChar>, keysPath: String, walletManager: UnsafeMutableRawPointer) -> PasswordCheck {
+        guard canRead(keysPath) else { return .unreadable }
+        // no_spend_key: a view-only or device wallet stores no spend key,
+        // and the view key alone proves the password decrypted the file.
+        switch MONERO_WalletManager_checkWalletPassword(walletManager, keysPath, password, true, 1) {
+        case 1: return .opens
+        case 0: return .doesNotOpen
+        default:
+            // wallet2 threw: the file went away or could not be read, or it
+            // cannot be parsed. Only a file that this process still reads
+            // is a corrupt one.
+            return canRead(keysPath) ? .doesNotOpen : .unreadable
+        }
+    }
+
+    private static func canRead(_ path: String) -> Bool {
+        (try? Data(contentsOf: URL(fileURLWithPath: path))) != nil
+    }
+
     enum Outcome: Equatable {
         /// The file opens with the new password and not with the old one.
         case rekeyed
         /// Nothing was written and the wallet object is as it was.
         case notStarted
-        /// The change failed and the backup went back on disk. The wallet
-        /// object can hold keys under the new password in memory: close it
-        /// without a store.
+        /// The change failed and the backup went back on disk, or, when the
+        /// files could not be read back, the files and the backup stay for
+        /// the next open's `recoverInterruptedRekey`. The wallet object can
+        /// hold keys under the new password in memory: close it without a
+        /// store.
         case reverted
     }
 
@@ -137,17 +172,23 @@ enum WalletFileRekey {
 
         let changed = MONERO_Wallet_setPassword(walletPtr, password)
         let status = MONERO_Wallet_status(walletPtr)
-        let newOpens = MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, password, true, 1)
-        let legacyOpens = MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, legacyPassword, true, 1)
+        let newCheck = checkPassword(password, keysPath: files.keysPath, walletManager: walletManager)
+        let legacyCheck = checkPassword(legacyPassword, keysPath: files.keysPath, walletManager: walletManager)
 
-        if changed, status == 0, newOpens, !legacyOpens {
+        if changed, status == 0, newCheck == .opens, legacyCheck == .doesNotOpen {
             removeBackup(files)
             NSLog("[MoneroCore] Wallet password migration done")
             return .rekeyed
         }
 
         let msg = stringFromCString(MONERO_Wallet_errorString(walletPtr)) ?? "unknown"
-        NSLog("[MoneroCore] Wallet password migration failed (status=\(status), new opens: \(newOpens), legacy opens: \(legacyOpens)): \(msg); putting the backup back")
+        if newCheck == .unreadable || legacyCheck == .unreadable {
+            // No answer from the files: write nothing more. The backup stays
+            // and the next open decides with it.
+            NSLog("[MoneroCore] Wallet password migration not checked: the files could not be read back (status=\(status)): \(msg); leaving the backup")
+            return .reverted
+        }
+        NSLog("[MoneroCore] Wallet password migration failed (status=\(status), new opens: \(newCheck == .opens), legacy opens: \(legacyCheck == .opens)): \(msg); putting the backup back")
         restoreBackup(files)
         return .reverted
     }
@@ -169,19 +210,29 @@ enum WalletFileRekey {
         recoverInterruptedRekey(files: files, password: cPassword, networkType: networkType, walletManager: walletManager)
 
         guard FileManager.default.fileExists(atPath: files.keysPath) else { return .noWalletFile }
-        if MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, cPassword, true, 1) {
-            if MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, cPassword, 1) != 0 {
-                return .deviceWallet
+        // A file that cannot be read gives .unreadable, and nothing is written.
+        switch checkPassword(cPassword, keysPath: files.keysPath, walletManager: walletManager) {
+        case .unreadable:
+            return .unreadable
+        case .opens:
+            switch MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, cPassword, 1) {
+            case 0: break
+            case ..<0: return .unreadable
+            default: return .deviceWallet
             }
             return .alreadyRekeyed(primaryAddress: primaryAddress(files: files, password: cPassword, networkType: networkType, walletManager: walletManager))
+        case .doesNotOpen:
+            break
         }
-        guard MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, cLegacy, true, 1) else {
+        guard checkPassword(cLegacy, keysPath: files.keysPath, walletManager: walletManager) == .opens else {
             return .unreadable
         }
         // 0 is a software wallet. Opening a device wallet's file talks to
         // the device.
-        if MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, cLegacy, 1) != 0 {
-            return .deviceWallet
+        switch MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, cLegacy, 1) {
+        case 0: break
+        case ..<0: return .unreadable
+        default: return .deviceWallet
         }
 
         guard let walletPtr = MONERO_WalletManager_openWallet(walletManager, files.walletPath, cLegacy, networkType.rawValue) else {
@@ -299,24 +350,32 @@ enum WalletFileRekey {
         try? fm.removeItem(at: files.stagedBackup)
         guard fm.fileExists(atPath: files.backup.path) else { return }
 
-        if liveFilesOpen(files: files, password: password, networkType: networkType, walletManager: walletManager) {
+        switch liveFilesOpen(files: files, password: password, networkType: networkType, walletManager: walletManager) {
+        case .opens:
             NSLog("[MoneroCore] An interrupted rekey had finished: removing its backup")
             removeBackup(files)
-        } else {
+        case .doesNotOpen:
             NSLog("[MoneroCore] An interrupted rekey had not finished: putting its backup back")
             restoreBackup(files)
+        case .unreadable:
+            // No answer from the live files: the next open tries again.
+            NSLog("[MoneroCore] An interrupted rekey left a backup, and the live files could not be read: leaving both")
         }
     }
 
-    private static func liveFilesOpen(files: Files, password: UnsafePointer<CChar>, networkType: NetworkType, walletManager: UnsafeMutableRawPointer) -> Bool {
-        guard FileManager.default.fileExists(atPath: files.keysPath),
-              MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, password, true, 1) else { return false }
+    private static func liveFilesOpen(files: Files, password: UnsafePointer<CChar>, networkType: NetworkType, walletManager: UnsafeMutableRawPointer) -> PasswordCheck {
+        // No live keys file: the backup is the wallet.
+        guard FileManager.default.fileExists(atPath: files.keysPath) else { return .doesNotOpen }
+        let check = checkPassword(password, keysPath: files.keysPath, walletManager: walletManager)
+        guard check == .opens else { return check }
         // A device wallet's open talks to the device: its keys file decides.
-        if MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, password, 1) != 0 { return true }
-        guard let walletPtr = MONERO_WalletManager_openWallet(walletManager, files.walletPath, password, networkType.rawValue) else { return false }
+        let device = MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, password, 1)
+        if device < 0 { return .unreadable }
+        if device != 0 { return .opens }
+        guard let walletPtr = MONERO_WalletManager_openWallet(walletManager, files.walletPath, password, networkType.rawValue) else { return .doesNotOpen }
         let opened = MONERO_Wallet_status(walletPtr) == 0
         MONERO_WalletManager_closeWallet(walletManager, walletPtr, false)
-        return opened
+        return opened ? .opens : .doesNotOpen
     }
 }
 

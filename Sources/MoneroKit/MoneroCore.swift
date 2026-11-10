@@ -220,7 +220,7 @@ class MoneroCore {
             // and wallet2's own close skip the store of a wallet whose open
             // failed.
             var openStatus: Int32 = 1
-            for candidate in passwordCandidates() {
+            for candidate in try passwordCandidates() {
                 if let failedPtr = recoveredWalletPtr {
                     MONERO_WalletManager_closeWallet(walletManagerPointer, failedPtr, false)
                     recoveredWalletPtr = nil
@@ -369,21 +369,30 @@ class MoneroCore {
     }
 
     /// The passwords to try on an existing `.keys` file, in order. The one
-    /// that `verifyWalletPassword` accepts comes alone. When none passes the
-    /// check, both come, current first, and the real open decides.
-    private func passwordCandidates() -> [(password: UnsafeMutablePointer<CChar>, isLegacy: Bool)] {
+    /// that wallet2's password check accepts comes alone. When none passes
+    /// the check, all come, current first, and the real open decides.
+    /// Throws, and writes nothing, when the file is gone or cannot be read
+    /// (its folder was removed while this Kit opened it): that is no answer
+    /// about the password, so it must not lead to the move aside and the
+    /// re-make below. A later start tries again.
+    private func passwordCandidates() throws -> [(password: UnsafeMutablePointer<CChar>, isLegacy: Bool)] {
         guard let cWalletPassword else { return [] }
         var candidates = [(password: cWalletPassword, isLegacy: false)]
         if let cLegacyWalletPassword {
             candidates.append((password: cLegacyWalletPassword, isLegacy: true))
         }
-        guard candidates.count > 1, let walletManagerPointer, let keysPath = keysFilePath else { return candidates }
-        // no_spend_key: a view-only or device wallet stores no spend key, and
-        // the view key alone proves the password decrypted the file.
-        if let verified = candidates.first(where: {
-            MONERO_WalletManager_verifyWalletPassword(walletManagerPointer, keysPath, $0.password, true, 1)
-        }) {
-            return [verified]
+        guard let walletManagerPointer, let keysPath = keysFilePath else { return candidates }
+        for candidate in candidates {
+            switch WalletFileRekey.checkPassword(candidate.password, keysPath: keysPath, walletManager: walletManagerPointer) {
+            case .opens:
+                return [candidate]
+            case .doesNotOpen:
+                continue
+            case .unreadable:
+                NSLog("[MoneroCore] ERROR the wallet file could not be read: not opening it now")
+                logger?.error("Wallet file could not be read: not opening it now")
+                throw MoneroCoreError.walletStatusError("Wallet keys failed to load")
+            }
         }
         return candidates
     }
