@@ -2516,12 +2516,38 @@ bool MONERO_WalletManager_verifyWalletPassword(void* wm_ptr, const char* keys_fi
     DEBUG_END()
 }
 
+// verifyWalletPassword with a third answer and no abort: 1 the password opens
+// the file, 0 it does not, -1 wallet2 threw. wallet2 throws when the .keys
+// file is gone or cannot be read (file_read_error: its folder was removed
+// while a Kit opened it) or cannot be parsed. DEBUG_END() above calls
+// std::abort() on that (SIGABRT in the 2026-11-10 test suite). -1 says
+// nothing about the password: a caller must not take it for a wrong one.
+int MONERO_WalletManager_checkWalletPassword(void* wm_ptr, const char* keys_file_name, const char* password, bool no_spend_key, uint64_t kdf_rounds) {
+    Monero::WalletManager *wm = reinterpret_cast<Monero::WalletManager*>(wm_ptr);
+    try {
+        return wm->verifyWalletPassword(std::string(keys_file_name), std::string(password), no_spend_key, kdf_rounds) ? 1 : 0;
+    } catch (const std::exception &e) {
+        std::cerr << "MONERO_WalletManager_checkWalletPassword failed: " << e.what() << std::endl;
+        return -1;
+    } catch (...) {
+        std::cerr << "MONERO_WalletManager_checkWalletPassword failed: unknown exception" << std::endl;
+        return -1;
+    }
+}
+
 //     virtual bool queryWalletDevice(Wallet::Device& device_type, const std::string &keys_file_name, const std::string &password, uint64_t kdf_rounds = 1) const = 0;
+// Returns -1 when the file could not be read or decrypted. WalletManagerImpl
+// catches wallet2's throw and returns false, and device_type stays unset:
+// before, that garbage came back as a device type (a file gone since the
+// password check could read as a software wallet, or as a device). -1 is not
+// a device type: callers check for it.
 int MONERO_WalletManager_queryWalletDevice(void* wm_ptr, const char* keys_file_name, const char* password, uint64_t kdf_rounds) {
     DEBUG_START()
     Monero::WalletManager *wm = reinterpret_cast<Monero::WalletManager*>(wm_ptr);
     Monero::Wallet::Device device_type;
-    wm->queryWalletDevice(device_type, std::string(keys_file_name), std::string(password), kdf_rounds);
+    if (!wm->queryWalletDevice(device_type, std::string(keys_file_name), std::string(password), kdf_rounds)) {
+        return -1;
+    }
     return device_type;
     DEBUG_END()
 }
