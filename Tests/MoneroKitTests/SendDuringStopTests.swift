@@ -81,6 +81,77 @@ final class SendDuringStopTests: XCTestCase {
         try assertBalanceAfterReopen(run, expected: run.funded - Int64(run.amount) - Int64(run.fee))
     }
 
+    /// The app's lock during a send: the stop is asked for (it waits for the
+    /// commit), and the PIN opens the wallet again in a new kit before the
+    /// node answers. The new kit waits for the slot, then syncs to the tip
+    /// with the send in its balance, and a later restart of it syncs again
+    /// (a kit that waited stayed the "waiting kit" before, and its restart
+    /// stopped it for good).
+    func testAWalletOpenedAgainDuringAStopThatWaitsForASendSyncs() throws {
+        let regtest = try Regtest.require()
+        let proxy = try HoldProxy(upstreamPort: Regtest.walletNodePort)
+        self.proxy = proxy
+
+        let seed = try Self.randomLegacySeed()
+        let walletId = "send-during-stop-\(UUID().uuidString)"
+        let password = String(repeating: "5d", count: 32)
+        walletIds.append(walletId)
+        let restoreHeight = try regtest.height()
+        let old = try makeKit(seed: seed, walletId: walletId, password: password,
+                              port: proxy.port, restoreHeight: restoreHeight)
+        kits.append(old)
+        old.start()
+
+        let address = try waitFor("primary address", timeout: 60) { old.primaryAddress.isEmpty ? nil : old.primaryAddress }
+        let funded: Int64 = 2_000_000_000_000
+        try regtest.transfer(to: address, amount: UInt64(funded))
+        try regtest.mine(blocks: 11)
+        _ = try waitFor("synced with unlocked funds", timeout: 240) {
+            old.walletState == .synced && old.balanceInfo.unlocked >= funded ? true : nil
+        }
+
+        let prepared = try old.prepareSend(to: regtest.faucetAddress, amount: .value(100_000_000_000), memo: nil)
+        let txid = try XCTUnwrap(prepared.txids.first)
+        proxy.mode = .late(seconds: 6)
+        let commitDone = expectation(description: "commit returned")
+        let failure = Box<Error>()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do { try old.commit(prepared) } catch { failure.value = error }
+            commitDone.fulfill()
+        }
+        _ = try waitFor("send request at the node proxy", timeout: 60) { proxy.sendRequests > 0 ? true : nil }
+        Thread.sleep(forTimeInterval: 0.5)
+
+        // The lock: a stop that does not wait. Then the PIN: a new kit.
+        old.stop()
+        let reopened = try makeKit(seed: seed, walletId: walletId, password: password,
+                                   port: proxy.port, restoreHeight: restoreHeight)
+        kits.append(reopened)
+        reopened.start()
+
+        wait(for: [commitDone], timeout: 60)
+        XCTAssertNil(failure.value, "the send failed: \(String(describing: failure.value))")
+        XCTAssertTrue(try regtest.poolContains(txid), "the sent transaction is not in the pool")
+        proxy.mode = .pass
+
+        try regtest.mine(blocks: 1)
+        let expected = funded - Int64(prepared.amount) - Int64(prepared.fee)
+        let tip = try regtest.height()
+        let balance = try waitFor("reopened wallet synced to \(tip)", timeout: 240) { () -> Int64? in
+            guard reopened.walletState == .synced, let heights = reopened.blockHeights, heights.walletHeight >= tip else { return nil }
+            return reopened.balanceInfo.all
+        }
+        XCTAssertEqual(balance, expected, "balance of the wallet opened during the stop")
+
+        reopened.restart()
+        try regtest.mine(blocks: 1)
+        let next = try regtest.height()
+        _ = try waitFor("restarted wallet synced to \(next)", timeout: 240) { () -> Bool? in
+            guard reopened.walletState == .synced, let heights = reopened.blockHeights, heights.walletHeight >= next else { return nil }
+            return true
+        }
+    }
+
     // MARK: - Run
 
     private struct Run {
