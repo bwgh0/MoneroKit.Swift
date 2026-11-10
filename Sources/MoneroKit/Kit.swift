@@ -317,6 +317,7 @@ public class Kit {
 
     public func start() {
         stopRequested = false
+        moneroCore.startRequested()
         // Use strong self to prevent deallocation during async startup
         // The Kit MUST remain alive while wallet2 is initializing
         lifecycleQueue.async { [self] in self._start() }
@@ -360,8 +361,12 @@ public class Kit {
         }
     }
 
+    /// A send's commit in flight is never cut: the stop waits for it (it
+    /// queues behind it), and the wallet opens no new node connection
+    /// meanwhile. A send that has not started yet sends nothing.
     public func stop() {
         stopRequested = true
+        moneroCore.stopRequested()
         lifecycleQueue.async { [weak self] in self?._stop() }
     }
 
@@ -373,6 +378,7 @@ public class Kit {
     /// `stop()` returns immediately and races whatever you do next.
     public func stopAsync() async {
         stopRequested = true
+        moneroCore.stopRequested()
         await withCheckedContinuation { continuation in
             lifecycleQueue.async { [weak self] in
                 self?._stop()
