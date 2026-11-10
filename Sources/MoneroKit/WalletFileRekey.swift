@@ -1,0 +1,357 @@
+import CMonero
+import Foundation
+
+/// What `Kit.rekeyWalletFile` did to one wallet file set.
+public enum WalletFileRekeyResult: Equatable {
+    /// No `.keys` file for this wallet id and network.
+    case noWalletFile
+    /// The file opens with `walletPassword` already. Nothing was written.
+    /// `primaryAddress` is the address wallet2 read from the file, nil when
+    /// the file did not open in full.
+    case alreadyRekeyed(primaryAddress: String?)
+    /// The file opened with the legacy password (the wallet id) and now
+    /// opens with `walletPassword` only. `primaryAddress` is the address
+    /// wallet2 read from the file.
+    case rekeyed(primaryAddress: String)
+    /// A Kit has a wallet open, and wallet2 runs one wallet at a time.
+    /// Nothing was written. Try again when no wallet is open.
+    case busy
+    /// The keys live on a hardware device. Opening the file talks to the
+    /// device, so it is re-keyed when its Kit opens it.
+    case deviceWallet
+    /// Neither password opens the file, or it opens without keys. Nothing
+    /// was written.
+    case unreadable
+    /// The file opens with the legacy password to another primary address
+    /// than `expectedPrimaryAddress`: it is not this wallet's file. Nothing
+    /// was written. The wallet's Kit moves it aside when it opens.
+    case otherWallet
+    /// The re-key did not finish. The files are as they were: the legacy
+    /// password still opens them, and the next try starts again.
+    case failed
+}
+
+/// wallet2 runs one wallet at a time in this process: two live wallet2
+/// objects share process-global C++ state. A Kit opens its wallet through
+/// `beginWalletOpen`, and `Kit.rekeyWalletFile` runs only while no Kit has a
+/// wallet open. A Kit that opens during a re-key waits for it (one wallet,
+/// about a second).
+final class WalletFileGate {
+    static let shared = WalletFileGate()
+
+    private let condition = NSCondition()
+    private var openWallets = 0
+    private var rekeying = false
+
+    func beginWalletOpen() {
+        condition.lock()
+        while rekeying { condition.wait() }
+        openWallets += 1
+        condition.unlock()
+    }
+
+    func endWalletOpen() {
+        condition.lock()
+        openWallets = max(0, openWallets - 1)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// True when no Kit has a wallet open. Then a re-key holds the gate
+    /// until `endRekey`.
+    func tryBeginRekey() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard openWallets == 0, !rekeying else { return false }
+        rekeying = true
+        return true
+    }
+
+    func endRekey() {
+        condition.lock()
+        rekeying = false
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+/// Re-encrypts wallet2 files that an older build encrypted with the wallet
+/// id (the folder name, so readable from the app container).
+///
+/// wallet2's change_password writes `wallet.keys` and then the cache file
+/// `wallet`, each through a `.new` file and a rename. The cache key comes
+/// from the password (wallet2 `setup_keys`), so a crash between the two
+/// writes leaves the keys under the new password and the cache under the
+/// old one, and neither password opens the pair. So the two files are
+/// copied to `rekey-backup` before the change, and the copy is deleted only
+/// when the new password opens the file and the old one does not. A copy
+/// that a crash left behind is put back (`recoverInterruptedRekey`) before
+/// the next open, and the re-key runs again.
+enum WalletFileRekey {
+    static let backupFolderName = "rekey-backup"
+    /// In the backup: the cache file did not exist when the backup was made.
+    static let noCacheMarker = "no-cache"
+
+    struct Files {
+        /// `.../monero_core/wallet`, the path wallet2 opens.
+        let walletPath: String
+
+        var keysPath: String { walletPath + ".keys" }
+        var directory: URL { URL(fileURLWithPath: walletPath).deletingLastPathComponent() }
+        var cacheName: String { URL(fileURLWithPath: walletPath).lastPathComponent }
+        var keysName: String { cacheName + ".keys" }
+        var backup: URL { directory.appendingPathComponent(WalletFileRekey.backupFolderName, isDirectory: true) }
+        /// A backup being copied. It counts only once renamed to `backup`.
+        var stagedBackup: URL { directory.appendingPathComponent(WalletFileRekey.backupFolderName + ".partial", isDirectory: true) }
+
+        func live(_ name: String) -> URL { directory.appendingPathComponent(name) }
+    }
+
+    enum Outcome: Equatable {
+        /// The file opens with the new password and not with the old one.
+        case rekeyed
+        /// Nothing was written and the wallet object is as it was.
+        case notStarted
+        /// The change failed and the backup went back on disk. The wallet
+        /// object can hold keys under the new password in memory: close it
+        /// without a store.
+        case reverted
+    }
+
+    // MARK: - Re-key an open wallet
+
+    /// Re-key the files of `walletPtr`, which opened with `legacyPassword`.
+    /// The caller holds the wallet open and no other wallet2 object uses
+    /// these files.
+    static func rekey(
+        walletPtr: UnsafeMutableRawPointer,
+        files: Files,
+        password: UnsafePointer<CChar>,
+        legacyPassword: UnsafePointer<CChar>,
+        walletManager: UnsafeMutableRawPointer
+    ) -> Outcome {
+        guard makeBackup(files) else {
+            NSLog("[MoneroCore] Rekey not started: the backup copy failed")
+            return .notStarted
+        }
+
+        let changed = MONERO_Wallet_setPassword(walletPtr, password)
+        let status = MONERO_Wallet_status(walletPtr)
+        let newOpens = MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, password, true, 1)
+        let legacyOpens = MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, legacyPassword, true, 1)
+
+        if changed, status == 0, newOpens, !legacyOpens {
+            removeBackup(files)
+            NSLog("[MoneroCore] Wallet password migration done")
+            return .rekeyed
+        }
+
+        let msg = stringFromCString(MONERO_Wallet_errorString(walletPtr)) ?? "unknown"
+        NSLog("[MoneroCore] Wallet password migration failed (status=\(status), new opens: \(newOpens), legacy opens: \(legacyOpens)): \(msg); putting the backup back")
+        restoreBackup(files)
+        return .reverted
+    }
+
+    // MARK: - Re-key a closed wallet
+
+    /// Re-key the files at `files` with no Kit. The caller holds the gate.
+    static func rekeyClosedWallet(files: Files, password: String, legacyPassword: String, expectedPrimaryAddress: String?, networkType: NetworkType) -> WalletFileRekeyResult {
+        guard let walletManager = MONERO_WalletManagerFactory_getWalletManager() else { return .failed }
+        guard let cPassword = strdup(password), let cLegacy = strdup(legacyPassword) else { return .failed }
+        defer {
+            // The passwords are secrets: zero them before the memory goes back.
+            for ptr in [cPassword, cLegacy] {
+                memset(ptr, 0, strlen(ptr))
+                free(ptr)
+            }
+        }
+
+        recoverInterruptedRekey(files: files, password: cPassword, networkType: networkType, walletManager: walletManager)
+
+        guard FileManager.default.fileExists(atPath: files.keysPath) else { return .noWalletFile }
+        if MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, cPassword, true, 1) {
+            if MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, cPassword, 1) != 0 {
+                return .deviceWallet
+            }
+            return .alreadyRekeyed(primaryAddress: primaryAddress(files: files, password: cPassword, networkType: networkType, walletManager: walletManager))
+        }
+        guard MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, cLegacy, true, 1) else {
+            return .unreadable
+        }
+        // 0 is a software wallet. Opening a device wallet's file talks to
+        // the device.
+        if MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, cLegacy, 1) != 0 {
+            return .deviceWallet
+        }
+
+        guard let walletPtr = MONERO_WalletManager_openWallet(walletManager, files.walletPath, cLegacy, networkType.rawValue) else {
+            return .failed
+        }
+        // store=false everywhere below: the re-key writes the files itself,
+        // and a close must never write the cache again.
+        guard MONERO_Wallet_status(walletPtr) == 0 else {
+            MONERO_WalletManager_closeWallet(walletManager, walletPtr, false)
+            return .failed
+        }
+        let address = stringFromCString(MONERO_Wallet_address(walletPtr, 0, 0)) ?? ""
+        let viewKey = stringFromCString(MONERO_Wallet_secretViewKey(walletPtr))
+        guard !address.isEmpty, !NullKeyAddress.isNullKey(address), viewKey != NullKeyAddress.zeroSecretKey else {
+            MONERO_WalletManager_closeWallet(walletManager, walletPtr, false)
+            return .unreadable
+        }
+        if let expectedPrimaryAddress, address != expectedPrimaryAddress {
+            NSLog("[MoneroCore] ERROR the wallet file opens to another address than this wallet's: not re-keying it")
+            MONERO_WalletManager_closeWallet(walletManager, walletPtr, false)
+            return .otherWallet
+        }
+
+        let outcome = rekey(walletPtr: walletPtr, files: files, password: cPassword, legacyPassword: cLegacy, walletManager: walletManager)
+        MONERO_WalletManager_closeWallet(walletManager, walletPtr, false)
+        return outcome == .rekeyed ? .rekeyed(primaryAddress: address) : .failed
+    }
+
+    /// The primary address of a software wallet file that opens with
+    /// `password`, or nil when it does not open in full.
+    private static func primaryAddress(files: Files, password: UnsafePointer<CChar>, networkType: NetworkType, walletManager: UnsafeMutableRawPointer) -> String? {
+        guard let walletPtr = MONERO_WalletManager_openWallet(walletManager, files.walletPath, password, networkType.rawValue) else { return nil }
+        defer { MONERO_WalletManager_closeWallet(walletManager, walletPtr, false) }
+        guard MONERO_Wallet_status(walletPtr) == 0,
+              let address = stringFromCString(MONERO_Wallet_address(walletPtr, 0, 0)),
+              !address.isEmpty, !NullKeyAddress.isNullKey(address) else { return nil }
+        return address
+    }
+
+    // MARK: - Backup
+
+    /// Copy `wallet.keys` and `wallet` to `backup`. False when a backup is
+    /// already there (it can be the only good copy) or the copy failed.
+    static func makeBackup(_ files: Files) -> Bool {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: files.backup.path) else { return false }
+        try? fm.removeItem(at: files.stagedBackup)
+        do {
+            try fm.createDirectory(at: files.stagedBackup, withIntermediateDirectories: false)
+            try fm.copyItem(at: files.live(files.keysName), to: files.stagedBackup.appendingPathComponent(files.keysName))
+            if fm.fileExists(atPath: files.live(files.cacheName).path) {
+                try fm.copyItem(at: files.live(files.cacheName), to: files.stagedBackup.appendingPathComponent(files.cacheName))
+            } else {
+                try Data().write(to: files.stagedBackup.appendingPathComponent(noCacheMarker))
+            }
+            try fm.moveItem(at: files.stagedBackup, to: files.backup)
+            return true
+        } catch {
+            try? fm.removeItem(at: files.stagedBackup)
+            return false
+        }
+    }
+
+    static func removeBackup(_ files: Files) {
+        try? FileManager.default.removeItem(at: files.backup)
+        try? FileManager.default.removeItem(at: files.stagedBackup)
+    }
+
+    /// Put the backup's files in place of the live ones. Each file goes
+    /// back through a copy and a rename, so a crash here leaves the whole
+    /// backup for the next try. The backup goes only when every file is back.
+    @discardableResult
+    static func restoreBackup(_ files: Files) -> Bool {
+        let fm = FileManager.default
+        let savedKeys = files.backup.appendingPathComponent(files.keysName)
+        guard fm.fileExists(atPath: savedKeys.path) else {
+            // Not a backup this code made: leave everything as it is.
+            return false
+        }
+        var restored = put(savedKeys, over: files.live(files.keysName))
+        if fm.fileExists(atPath: files.backup.appendingPathComponent(noCacheMarker).path) {
+            // No cache before the re-key: drop the one the re-key wrote.
+            if fm.fileExists(atPath: files.live(files.cacheName).path) {
+                restored = restored && (try? fm.removeItem(at: files.live(files.cacheName))) != nil
+            }
+        } else {
+            let savedCache = files.backup.appendingPathComponent(files.cacheName)
+            restored = restored && fm.fileExists(atPath: savedCache.path) && put(savedCache, over: files.live(files.cacheName))
+        }
+        if restored {
+            removeBackup(files)
+        }
+        return restored
+    }
+
+    private static func put(_ saved: URL, over live: URL) -> Bool {
+        let fm = FileManager.default
+        let temp = live.appendingPathExtension("rekey-restore")
+        try? fm.removeItem(at: temp)
+        guard (try? fm.copyItem(at: saved, to: temp)) != nil else { return false }
+        guard rename(temp.path, live.path) == 0 else {
+            try? fm.removeItem(at: temp)
+            return false
+        }
+        return true
+    }
+
+    /// A re-key that a crash stopped left a backup. When the live files
+    /// open with `password` (wallet2 wrote both), the backup goes. Else it
+    /// goes back in place of the live files. Call before any wallet2 object
+    /// opens these files.
+    static func recoverInterruptedRekey(files: Files, password: UnsafePointer<CChar>, networkType: NetworkType, walletManager: UnsafeMutableRawPointer) {
+        let fm = FileManager.default
+        // A copy that never finished: the re-key never started.
+        try? fm.removeItem(at: files.stagedBackup)
+        guard fm.fileExists(atPath: files.backup.path) else { return }
+
+        if liveFilesOpen(files: files, password: password, networkType: networkType, walletManager: walletManager) {
+            NSLog("[MoneroCore] An interrupted rekey had finished: removing its backup")
+            removeBackup(files)
+        } else {
+            NSLog("[MoneroCore] An interrupted rekey had not finished: putting its backup back")
+            restoreBackup(files)
+        }
+    }
+
+    private static func liveFilesOpen(files: Files, password: UnsafePointer<CChar>, networkType: NetworkType, walletManager: UnsafeMutableRawPointer) -> Bool {
+        guard FileManager.default.fileExists(atPath: files.keysPath),
+              MONERO_WalletManager_verifyWalletPassword(walletManager, files.keysPath, password, true, 1) else { return false }
+        // A device wallet's open talks to the device: its keys file decides.
+        if MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, password, 1) != 0 { return true }
+        guard let walletPtr = MONERO_WalletManager_openWallet(walletManager, files.walletPath, password, networkType.rawValue) else { return false }
+        let opened = MONERO_Wallet_status(walletPtr) == 0
+        MONERO_WalletManager_closeWallet(walletManager, walletPtr, false)
+        return opened
+    }
+}
+
+public extension Kit {
+    /// True when `walletId` has wallet2 files for `networkType`: a keys
+    /// file, or the backup of a re-key that did not finish.
+    static func walletFileExists(walletId: String, networkType: NetworkType = .mainnet) -> Bool {
+        guard let directory = try? FileHandler._url(for: "MoneroKit/\(walletId)/network_\(networkType.rawValue)/monero_core") else { return false }
+        let files = WalletFileRekey.Files(walletPath: directory.appendingPathComponent("wallet").path)
+        return FileManager.default.fileExists(atPath: files.keysPath) || FileManager.default.fileExists(atPath: files.backup.path)
+    }
+
+    /// Re-key one wallet's files with no Kit, for a wallet the user has not
+    /// opened yet. A file that opens with `walletId` (older builds) is
+    /// re-encrypted under `walletPassword`; see `WalletFileRekey`. The
+    /// caller saves `walletPassword` before this runs and runs it once at a
+    /// time, off the main thread. It waits for nothing: while any Kit has a
+    /// wallet open, it returns `.busy` at once. With `expectedPrimaryAddress`,
+    /// a legacy file of another wallet is left as it is (`.otherWallet`).
+    static func rekeyWalletFile(walletId: String, walletPassword: String, expectedPrimaryAddress: String? = nil, networkType: NetworkType = .mainnet, moneroCoreLogLevel: Int32? = 0) throws -> WalletFileRekeyResult {
+        guard walletPassword.utf8.count >= minimumWalletPasswordLength, walletPassword != walletId else {
+            throw MoneroKitError.weakWalletPassword
+        }
+        let directory = try FileHandler._url(for: "MoneroKit/\(walletId)/network_\(networkType.rawValue)/monero_core")
+        let files = WalletFileRekey.Files(walletPath: directory.appendingPathComponent("wallet").path)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: files.keysPath) || fm.fileExists(atPath: files.backup.path) else { return .noWalletFile }
+
+        guard WalletFileGate.shared.tryBeginRekey() else { return .busy }
+        defer { WalletFileGate.shared.endRekey() }
+
+        if let moneroCoreLogLevel {
+            MONERO_WalletManagerFactory_setLogLevel(moneroCoreLogLevel)
+        }
+        let expected = expectedPrimaryAddress.flatMap { $0.isEmpty ? nil : $0 }
+        return WalletFileRekey.rekeyClosedWallet(files: files, password: walletPassword, legacyPassword: walletId, expectedPrimaryAddress: expected, networkType: networkType)
+    }
+}

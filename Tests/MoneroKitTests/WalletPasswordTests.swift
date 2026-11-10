@@ -274,6 +274,240 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertFalse(opens(path, id), "the wallet id still opens the file")
     }
 
+    // MARK: - Re-key at launch (no Kit)
+
+    private func newWalletId() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    /// The path a Kit with `walletId` opens, next to the database a wallet
+    /// that ran once has. (A Kit with no database removes the wallet files.)
+    private func kitWalletPath(_ id: String) throws -> String {
+        let base = "MoneroKit/\(id)/network_\(NetworkType.mainnet.rawValue)"
+        let storage = GrdbStorage(databaseFilePath: try FileHandler.directoryURL(for: base).appendingPathComponent("storage").path)
+        storage.update(blockHeights: BlockHeights(daemonHeight: 1, walletHeight: 1))
+        return try FileHandler.directoryURL(for: "\(base)/monero_core").appendingPathComponent("wallet").path
+    }
+
+    private func makeKit(_ wallet: MoneroWallet, id: String, allowLegacy: Bool = true, expected: String? = nil) throws -> Kit {
+        try Kit(wallet: wallet, account: 0, walletId: id, walletPassword: secret, allowLegacyPassword: allowLegacy,
+                expectedPrimaryAddress: expected, node: Self.offlineNode, reachabilityManager: ReachabilityManager(), logger: nil)
+    }
+
+    private func backupPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent(WalletFileRekey.backupFolderName).path
+    }
+
+    private func fileBytes(_ path: String) throws -> [Data] {
+        [try Data(contentsOf: URL(fileURLWithPath: path + ".keys")), try Data(contentsOf: URL(fileURLWithPath: path))]
+    }
+
+    /// True when the keys file and the cache both open with `password`.
+    private func fullyOpens(_ path: String, _ password: String) -> Bool {
+        let manager = MONERO_WalletManagerFactory_getWalletManager()
+        guard let ptr = MONERO_WalletManager_openWallet(manager, path, password, NetworkType.mainnet.rawValue) else { return false }
+        defer { MONERO_WalletManager_closeWallet(manager, ptr, false) }
+        return MONERO_Wallet_status(ptr) == 0
+    }
+
+    /// wallet2's change_password on the files at `path`, as the re-key runs it.
+    private func changePassword(_ path: String, from old: String, to new: String) {
+        let manager = MONERO_WalletManagerFactory_getWalletManager()
+        guard let ptr = MONERO_WalletManager_openWallet(manager, path, old, NetworkType.mainnet.rawValue) else { return XCTFail("no wallet") }
+        XCTAssertEqual(MONERO_Wallet_status(ptr), 0)
+        XCTAssertTrue(MONERO_Wallet_setPassword(ptr, new))
+        MONERO_WalletManager_closeWallet(manager, ptr, false)
+    }
+
+    /// A wallet the user never opens: the launch pass re-keys it with no Kit.
+    func testRekeyWalletFileReKeysAWalletThatWasNotOpened() async throws {
+        let id = newWalletId()
+        defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+        let path = try kitWalletPath(id)
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: id)
+
+        XCTAssertEqual(try Kit.rekeyWalletFile(walletId: id, walletPassword: secret), .rekeyed(primaryAddress: address))
+        XCTAssertTrue(opens(path, secret), "the file was not re-keyed")
+        XCTAssertFalse(opens(path, id), "the wallet id still opens the file")
+        XCTAssertTrue(fullyOpens(path, secret), "the cache does not open with the new password")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)), "the backup is still there")
+
+        // The second run writes nothing.
+        let before = try fileBytes(path)
+        XCTAssertEqual(try Kit.rekeyWalletFile(walletId: id, walletPassword: secret), .alreadyRekeyed(primaryAddress: address))
+        XCTAssertEqual(try fileBytes(path), before, "the second run changed the files")
+
+        // The wallet opens with the new password only, as it was.
+        let kit = try makeKit(bip39(""), id: id, allowLegacy: false, expected: address)
+        await kit.prepareOnly()
+        XCTAssertEqual(kit.runtimePrimaryAddress, address)
+        XCTAssertTrue(kit.walletFileUsesWalletPassword)
+        await kit.stopAsync()
+        XCTAssertEqual(movedAside(path), [], "the re-keyed wallet was made again")
+    }
+
+    func testRekeyWalletFileWithNoWalletFileWritesNothing() throws {
+        let id = newWalletId()
+        defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+        XCTAssertEqual(try Kit.rekeyWalletFile(walletId: id, walletPassword: secret), .noWalletFile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try FileHandler._url(for: "MoneroKit/\(id)").path), "a folder was made")
+        XCTAssertThrowsError(try Kit.rekeyWalletFile(walletId: id, walletPassword: id), "the wallet id was taken as the password")
+    }
+
+    /// wallet2 runs one wallet at a time: no re-key while a Kit has one open.
+    func testRekeyWalletFileWaitsWhileAKitHasAWalletOpen() async throws {
+        let openId = newWalletId(), otherId = newWalletId()
+        defer {
+            try? FileHandler.remove(for: "MoneroKit/\(openId)")
+            try? FileHandler.remove(for: "MoneroKit/\(otherId)")
+        }
+        let otherPath = try kitWalletPath(otherId)
+        let address = try makeLegacyWallet(bip39("other"), path: otherPath, legacy: otherId)
+
+        let kit = try makeKit(bip39(""), id: openId)
+        await kit.prepareOnly()
+        XCTAssertEqual(try Kit.rekeyWalletFile(walletId: otherId, walletPassword: secret), .busy)
+        XCTAssertTrue(opens(otherPath, otherId), "a busy run wrote the file")
+        await kit.stopAsync()
+
+        XCTAssertEqual(try Kit.rekeyWalletFile(walletId: otherId, walletPassword: secret), .rekeyed(primaryAddress: address))
+    }
+
+    // MARK: - Crash during a re-key
+
+    /// The backup is on disk and nothing else happened yet.
+    func testCrashBeforeThePasswordChangeKeepsTheWalletOpenable() throws {
+        let path = try walletPath("crash-before")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertTrue(opens(path, secret))
+        XCTAssertFalse(opens(path, legacyId))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+        XCTAssertEqual(movedAside(path), [], "the wallet was made again")
+    }
+
+    /// wallet2 wrote the keys file under the new password, then the app
+    /// died before it wrote the cache. Neither password opens that pair.
+    func testCrashBetweenTheKeysAndTheCacheWriteKeepsTheWalletOpenable() throws {
+        let path = try walletPath("crash-between")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let cacheBefore = try Data(contentsOf: URL(fileURLWithPath: path))
+
+        // The keys file wallet2 writes first: re-key a copy and take its keys file.
+        let copy = try walletPath("crash-between-copy")
+        try FileManager.default.copyItem(atPath: path, toPath: copy)
+        try FileManager.default.copyItem(atPath: path + ".keys", toPath: copy + ".keys")
+        changePassword(copy, from: legacyId, to: secret)
+
+        XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+        XCTAssertEqual(rename(copy + ".keys", path + ".keys"), 0)
+        XCTAssertFalse(fullyOpens(path, secret), "the test does not make the half-written state")
+        XCTAssertFalse(fullyOpens(path, legacyId), "the test does not make the half-written state")
+
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertTrue(opens(path, secret))
+        XCTAssertFalse(opens(path, legacyId))
+        XCTAssertTrue(fullyOpens(path, secret))
+        XCTAssertEqual(movedAside(path), [], "the wallet was made again: its tx keys would be gone")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+        XCTAssertNotEqual(try Data(contentsOf: URL(fileURLWithPath: path)), cacheBefore, "the cache was not re-keyed")
+    }
+
+    /// wallet2 wrote both files, then the app died before the backup went.
+    func testCrashAfterThePasswordChangeKeepsTheNewFiles() throws {
+        let path = try walletPath("crash-after")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+        changePassword(path, from: legacyId, to: secret)
+
+        // No legacy password: the files must open with the new one.
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret), address)
+        XCTAssertFalse(opens(path, legacyId), "the backup went back over the re-keyed files")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+        XCTAssertEqual(movedAside(path), [])
+    }
+
+    // MARK: - Files another app put in the container
+
+    /// After the migration the legacy password is refused: a file that
+    /// opens with the wallet id was put there by someone else.
+    func testKitRefusesTheLegacyPasswordAfterTheMigration() async throws {
+        let id = newWalletId()
+        defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+        let own = try XCTUnwrap(openAndClose(bip39(""), path: try walletPath("own"), password: secret))
+        let path = try kitWalletPath(id)
+        let planted = try makeLegacyWallet(bip39("planted"), path: path, legacy: id)
+        XCTAssertNotEqual(planted, own)
+
+        let kit = try makeKit(bip39(""), id: id, allowLegacy: false)
+        await kit.prepareOnly()
+        XCTAssertEqual(kit.runtimePrimaryAddress, own, "the planted file was used")
+        XCTAssertEqual(kit.primaryAddress, own)
+        XCTAssertEqual(kit.openedPrimaryAddress, own)
+        await kit.stopAsync()
+        XCTAssertEqual(movedAside(path).count, 1, "the planted file was not moved aside")
+        XCTAssertTrue(opens(path, secret))
+    }
+
+    /// Before the migration a swapped file opens with the wallet id: the
+    /// address the caller keeps shows it is not this wallet's file.
+    func testKitRejectsAWalletFileOfAnotherAddress() async throws {
+        let id = newWalletId()
+        defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+        let own = try XCTUnwrap(openAndClose(bip39(""), path: try walletPath("own"), password: secret))
+        let path = try kitWalletPath(id)
+        _ = try makeLegacyWallet(bip39("planted"), path: path, legacy: id)
+
+        // The launch pass leaves it as it is.
+        XCTAssertEqual(try Kit.rekeyWalletFile(walletId: id, walletPassword: secret, expectedPrimaryAddress: own), .otherWallet)
+        XCTAssertTrue(opens(path, id), "the launch pass changed the planted file")
+
+        let kit = try makeKit(bip39(""), id: id, expected: own)
+        // Before the wallet opens, only the kept address shows.
+        XCTAssertEqual(kit.primaryAddress, own)
+        XCTAssertEqual(kit.receiveAddress, own)
+        XCTAssertEqual(kit.usedAddresses.map(\.address), [own])
+        XCTAssertEqual(kit.openedPrimaryAddress, "")
+        await kit.prepareOnly()
+        XCTAssertEqual(kit.runtimePrimaryAddress, own, "the planted file was used")
+        XCTAssertEqual(kit.primaryAddress, own)
+        await kit.stopAsync()
+        XCTAssertEqual(movedAside(path).count, 1, "the planted file was not moved aside")
+    }
+
+    /// Address rows in the database are not trusted: only the ones wallet2
+    /// derived show.
+    func testKitIgnoresStoredAddressRowsTheWalletDidNotDerive() async throws {
+        let id = newWalletId()
+        let base = "MoneroKit/\(id)/network_\(NetworkType.mainnet.rawValue)"
+        defer { try? FileHandler.remove(for: "MoneroKit/\(id)") }
+        let planted = try XCTUnwrap(openAndClose(bip39("planted"), path: try walletPath("planted"), password: secret))
+
+        let first = try makeKit(bip39(""), id: id)
+        await first.prepareOnly()
+        let own = first.runtimePrimaryAddress
+        await first.stopAsync()
+        XCTAssertFalse(own.isEmpty)
+
+        let storage = GrdbStorage(databaseFilePath: try FileHandler.directoryURL(for: base).appendingPathComponent("storage").path)
+        storage.update(subAddresses: [SubAddress(address: planted, index: 0), SubAddress(address: planted, index: 1)])
+
+        let unknown = try makeKit(bip39(""), id: id)
+        XCTAssertEqual(unknown.primaryAddress, "", "a stored row was served")
+        XCTAssertEqual(unknown.receiveAddress, "", "a stored row was served")
+        XCTAssertEqual(unknown.usedAddresses.count, 0)
+
+        let kit = try makeKit(bip39(""), id: id, expected: own)
+        XCTAssertEqual(kit.receiveAddress, own)
+        await kit.prepareOnly()
+        XCTAssertEqual(kit.primaryAddress, own)
+        XCTAssertNotEqual(kit.receiveAddress, planted)
+        XCTAssertFalse(kit.usedAddresses.contains { $0.address == planted })
+        await kit.stopAsync()
+    }
+
     // MARK: - Tx keys (regtest)
 
     /// send → migrate → the tx key is still there. The tx key exists only in
