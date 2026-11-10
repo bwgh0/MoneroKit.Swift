@@ -61,6 +61,12 @@ class MoneroCore {
     private(set) var walletFileUsesPassword = false
     private let logger: Logger?
     private let moneroCoreLogLevel: Int32? // 0..4
+    /// Keeps a send's commit alive through a stop: see `CommitGate`.
+    private let commitGate = CommitGate { walletPointer in
+        let t0 = Date()
+        MONERO_Wallet_setOffline(walletPointer, true)
+        NSLog("[MoneroCore] stop: wallet offline after %.0fms (no new node connection)", Date().timeIntervalSince(t0) * 1000)
+    }
     private var restoreHeight: UInt64 = 0
     var account: UInt32
     var node: Node
@@ -985,8 +991,23 @@ class MoneroCore {
     func stop() {
         NSLog("[MoneroCore] stop() called, self=\(Unmanaged.passUnretained(self).toOpaque())")
         abortDaemonRequests()
+        // A stop asked for during a send started a helper that turns the
+        // wallet offline. It ends right after the abort; wait for it before
+        // the wallet closes.
+        commitGate.waitForHelper()
         stopWalletServices()
         stopCore()
+    }
+
+    /// A stop was asked for. Called on the caller's thread, before the stop
+    /// queues behind a send's commit; returns at once. See `CommitGate`.
+    func stopRequested() {
+        commitGate.close()
+    }
+
+    /// A new start: sends go through again.
+    func startRequested() {
+        commitGate.reopen()
     }
 
     func refresh(isSyncChunk: Bool = false) {
@@ -1268,6 +1289,11 @@ class MoneroCore {
         guard !prepared.isUsed else {
             throw MoneroCoreError.transactionSendFailed("Transaction already sent")
         }
+        // A stop asked for before the commit wins: the wallet is closing.
+        guard commitGate.begin(walletPointer: walletPtr, transactionCount: prepared.txids.count) else {
+            NSLog("[MoneroCore] send: the wallet is stopping, nothing sent")
+            throw MoneroCoreError.walletNotInitialized
+        }
         prepared.isUsed = true
         let txPtr = prepared.pointer
 
@@ -1276,9 +1302,22 @@ class MoneroCore {
         }
 
         NSLog("[MoneroCore] send: committing transaction...")
-        guard MONERO_PendingTransaction_commit(txPtr, "", false) else {
+        // A stop that comes now waits for this call (it queues behind it on
+        // the kit's lifecycle queue) and never cuts it: see `CommitGate`.
+        let committed = MONERO_PendingTransaction_commit(txPtr, "", false)
+        let stopping = commitGate.end()
+        guard committed else {
             let error = stringFromCString(MONERO_PendingTransaction_errorString(txPtr)) ?? "Unknown commit error"
             NSLog("[MoneroCore] send: commit failed, error='\(error)'")
+            // wallet2 sends several transactions one by one and drops each
+            // one the node took. A refusal of a later one comes after the
+            // first went out: the error must not read as "nothing sent".
+            let total = prepared.txids.count
+            let left = Int(MONERO_PendingTransaction_txCount(txPtr))
+            if total > 1, left < total {
+                NSLog("[MoneroCore] send: \(total - left) of \(total) transactions went out before the commit failed")
+                throw MoneroCoreError.transactionCommitFailed("\(total - left) of \(total) transactions went out, then the send stopped")
+            }
             throw MoneroCoreError.transactionCommitFailed(error)
         }
         NSLog("[MoneroCore] send: transaction committed successfully")
@@ -1302,6 +1341,11 @@ class MoneroCore {
         // would lose it permanently.
         storeWallet(walletPointer: walletPtr)
 
+        // The stop runs next and closes the wallet: no new sync.
+        guard !stopping else {
+            NSLog("[MoneroCore] send: a stop is pending, no sync after the send")
+            return
+        }
         startStateManager()
     }
 

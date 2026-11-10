@@ -29,7 +29,7 @@ class KitManager {
                 waitingKitId = kitId
                 return .waiting
             } else {
-                runningKitId = kitId
+                take(kitId)
                 return .running
             }
         }
@@ -44,9 +44,22 @@ class KitManager {
                     return .obselete
                 }
             } else {
-                runningKitId = kitId
+                take(kitId)
                 return .running
             }
+        }
+    }
+
+    /// The kit runs now, so it no longer waits. A kit that waited and then
+    /// ran stayed the waiting kit before: every later `_restart()` of it
+    /// (a refresh while not synced, `restart()`) stopped it and never
+    /// started it again, since a kit "waited". A kit waits, for example,
+    /// when the app opens the wallet again while the last stop still waits
+    /// for a send's commit. Call on `queue`.
+    private func take(_ kitId: String) {
+        runningKitId = kitId
+        if waitingKitId == kitId {
+            waitingKitId = nil
         }
     }
 
