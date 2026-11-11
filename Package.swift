@@ -53,6 +53,8 @@ let package = Package(
             resources: [
                 // Shared with the Android suite (app/src/test/resources).
                 .copy("Resources/legacy-vectors.json"),
+                // Served chains and refusal fixtures for TLSRootsTests.
+                .copy("Resources/tls-chains"),
             ]
         ),
     ],

@@ -612,7 +612,7 @@ class MoneroCore {
         // autodetect reaches all three https default nodes, use_ssl=true
         // with the bundled roots reaches only node.monero.one).
         let useSSL = node.requireVerifiedTLS
-        if useSSL, let caPath = Bundle.module.path(forResource: "tls-roots", ofType: "pem") {
+        if useSSL, let caPath = TLSRoots.bundledPEMPath {
             setenv("MONERO_TLS_CA_FILE", caPath, 1)
         }
         NSLog("[MoneroCore] Initializing wallet with daemon: \(node.url.absoluteString), useSSL=\(useSSL), proxy=\(node.proxy ?? "none")")
