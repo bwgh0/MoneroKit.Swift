@@ -156,6 +156,43 @@ final class BurnAddressTests: XCTestCase {
         XCTAssertEqual(sendFailure { _ = try kit.send(to: real.address, amount: .value(0), memo: nil) }, "Invalid amount")
     }
 
+    // MARK: - Empty seed
+
+    /// PBKDF2("") is one key for every phone: an empty BIP39 list never
+    /// makes a wallet.
+    func testEmptyBip39SeedIsRefused() {
+        for empty in [[], [""], ["", " "], ["\n"]] as [[String]] {
+            XCTAssertTrue(MoneroCore.isEmptySeed(empty))
+            XCTAssertThrowsError(try spendKeyHexFromBip39(mnemonic: empty)) { XCTAssertEqual($0 as? MoneroKitError, .invalidSeed) }
+            XCTAssertThrowsError(try Kit.key(wallet: .bip39(seed: empty, passphrase: ""), privateKey: true, spendKey: true))
+        }
+        XCTAssertFalse(MoneroCore.isEmptySeed(["abandon"]))
+        XCTAssertNoThrow(try spendKeyHexFromBip39(mnemonic: Array(repeating: "abandon", count: 23) + ["art"]))
+    }
+
+    /// A kit made with an empty BIP39 list opens no wallet and shows no
+    /// address.
+    func testKitWithAnEmptyBip39SeedMakesNoWallet() throws {
+        let id = "burn-empty-\(UUID().uuidString)"
+        defer {
+            if let url = try? FileHandler.directoryURL(for: "MoneroKit/\(id)") { try? FileManager.default.removeItem(at: url) }
+        }
+        let kit = try Kit(wallet: .bip39(seed: [], passphrase: ""), account: 0, walletId: id,
+                          walletPassword: String(repeating: "5d", count: 32),
+                          node: Node(url: URL(string: "http://localhost:1")!, isTrusted: false),
+                          networkType: .mainnet, reachabilityManager: ReachabilityManager(), logger: nil)
+        kit.start()
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline, kit.primaryAddress.isEmpty { Thread.sleep(forTimeInterval: 0.25) }
+        XCTAssertTrue(kit.primaryAddress.isEmpty, "an empty seed opened a wallet")
+        let stopped = expectation(description: "stop")
+        Task {
+            await kit.stopAsync()
+            stopped.fulfill()
+        }
+        wait(for: [stopped], timeout: 60)
+    }
+
     private func sendFailure(_ work: () throws -> Void) -> String? {
         do {
             try work()

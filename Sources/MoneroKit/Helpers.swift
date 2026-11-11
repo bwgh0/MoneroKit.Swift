@@ -115,6 +115,9 @@ enum MoneroBase58 {
 /// `.bip39` wallets — the golden test in Bip39DerivationTests pins it, and
 /// every wallet created since the scheme shipped depends on it not moving.
 func spendKeyHexFromBip39(mnemonic: [String], passphrase: String = "") throws -> String {
+    // PBKDF2 of an empty phrase is one fixed key: every such wallet would
+    // be the same wallet.
+    guard !MoneroCore.isEmptySeed(mnemonic) else { throw MoneroKitError.invalidSeed }
     guard let seed = Mnemonic.seed(mnemonic: mnemonic, prefix: saltPrefix, passphrase: passphrase) else {
         throw MoneroKitError.invalidSeed
     }

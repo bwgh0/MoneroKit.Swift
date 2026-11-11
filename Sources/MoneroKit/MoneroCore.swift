@@ -502,6 +502,9 @@ class MoneroCore {
 
         switch wallet {
         case let .bip39(mnemonic, passphrase):
+            // An empty list derives PBKDF2("") — the same wallet on every
+            // phone, so anyone could spend from it.
+            guard !Self.isEmptySeed(mnemonic) else { throw MoneroKitError.invalidSeed }
             // Recover directly from the derived spend key instead of going
             // spend key → 25 words → wallet2 words_to_bytes → spend key.
             // The words leg ran through Wallet::bytesToWords, a fork addition
@@ -526,6 +529,7 @@ class MoneroCore {
             )
 
         case let .legacy(mnemonic, passphrase):
+            guard !Self.isEmptySeed(mnemonic) else { throw MoneroKitError.invalidSeed }
             // NFC: wallet2 matches words byte for byte against its NFC word
             // lists. NFKD split accented, umlauted, dakuten and й/ё letters,
             // so Spanish, German, Japanese and Russian restores with such a
@@ -544,6 +548,7 @@ class MoneroCore {
             )
 
         case let .polyseed(mnemonic, passphrase):
+            guard !Self.isEmptySeed(mnemonic) else { throw MoneroKitError.invalidSeed }
             let seed = mnemonic.joined(separator: " ").decomposedStringWithCompatibilityMapping
 
             recoveredWalletPtr = MONERO_WalletManager_createWalletFromPolyseed(
@@ -1454,6 +1459,11 @@ extension MoneroCore {
     static func isValid(address: String, networkType: NetworkType) -> Bool {
         guard !NullKeyAddress.isNullKey(address) else { return false }
         return MONERO_Wallet_addressValid((address as NSString).utf8String, networkType.rawValue)
+    }
+
+    /// No words, or only empty or blank ones.
+    static func isEmptySeed(_ words: [String]) -> Bool {
+        words.joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Refuses, before wallet2 builds anything, a burn address
