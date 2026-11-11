@@ -552,15 +552,19 @@ public class Kit {
         // now performs after commit (so callers can immediately read
         // the just-broadcast tx) doesn't race a concurrent refresh
         // or estimateFee on the same wallet pointer.
-        try onLifecycleQueue { try moneroCore.send(to: address, amount: amount, priority: priority, memo: memo) }
+        try MoneroCore.checkSend(to: address, amount: amount)
+        return try onLifecycleQueue { try moneroCore.send(to: address, amount: amount, priority: priority, memo: memo) }
     }
 
     /// Signs a transaction and returns it unbroadcast. Its txids are final:
     /// save them, then call `commit(_:)`. Nothing reaches the network until
     /// the commit, and a transaction that is never committed is dropped.
     /// A hardware wallet signs on the device here.
+    /// Throws `MoneroCoreError.transactionSendFailed` for a burn address
+    /// (`NullKeyAddress.isNullKey`), before anything is built.
     public func prepareSend(to address: String, amount: SendAmount, priority: SendPriority = .default, memo: String?) throws -> PreparedTransaction {
-        try onLifecycleQueue { try moneroCore.prepareSend(to: address, amount: amount, priority: priority, memo: memo) }
+        try MoneroCore.checkSend(to: address, amount: amount)
+        return try onLifecycleQueue { try moneroCore.prepareSend(to: address, amount: amount, priority: priority, memo: memo) }
     }
 
     /// Broadcasts a transaction from `prepareSend(to:amount:priority:memo:)`.

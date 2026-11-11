@@ -1224,6 +1224,7 @@ class MoneroCore {
 
     /// Signs a transaction and returns it unbroadcast, with its final txids.
     func prepareSend(to address: String, amount: SendAmount, priority: SendPriority = .default, memo: String? = nil) throws -> PreparedTransaction {
+        try Self.checkSend(to: address, amount: amount)
         guard let walletPtr = walletPointer else {
             NSLog("[MoneroCore] send: walletPointer is nil")
             throw MoneroCoreError.walletNotInitialized
@@ -1446,8 +1447,22 @@ extension MoneroCore {
         return (resolvedSeedPhrase, resolvedPassphrase)
     }
 
+    /// wallet2's address check, and never a burn address
+    /// (`NullKeyAddress.isNullKey`). The current wallet2 refuses those too
+    /// (BurnAddressTests); the kit's own check keeps a library change from
+    /// letting one through.
     static func isValid(address: String, networkType: NetworkType) -> Bool {
-        MONERO_Wallet_addressValid((address as NSString).utf8String, networkType.rawValue)
+        guard !NullKeyAddress.isNullKey(address) else { return false }
+        return MONERO_Wallet_addressValid((address as NSString).utf8String, networkType.rawValue)
+    }
+
+    /// Refuses a burn address (`NullKeyAddress.isNullKey`) before wallet2
+    /// builds anything. Every send path runs this.
+    static func checkSend(to address: String, amount: SendAmount) throws {
+        guard !NullKeyAddress.isNullKey(address) else {
+            NSLog("[MoneroCore] send: refused a burn address")
+            throw MoneroCoreError.transactionSendFailed("Invalid address")
+        }
     }
 
     static func isValid(viewKey: String, address: String, isViewKey: Bool, networkType: NetworkType) -> Bool {
