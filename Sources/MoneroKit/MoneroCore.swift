@@ -1456,12 +1456,18 @@ extension MoneroCore {
         return MONERO_Wallet_addressValid((address as NSString).utf8String, networkType.rawValue)
     }
 
-    /// Refuses a burn address (`NullKeyAddress.isNullKey`) before wallet2
-    /// builds anything. Every send path runs this.
+    /// Refuses, before wallet2 builds anything, a burn address
+    /// (`NullKeyAddress.isNullKey`) and an amount of 0 or less: wallet2
+    /// reads an amount of 0 as a sweep of the whole balance (only
+    /// `.all` asks for that). Every send path runs this.
     static func checkSend(to address: String, amount: SendAmount) throws {
         guard !NullKeyAddress.isNullKey(address) else {
             NSLog("[MoneroCore] send: refused a burn address")
             throw MoneroCoreError.transactionSendFailed("Invalid address")
+        }
+        if case let .value(value) = amount, value <= 0 {
+            NSLog("[MoneroCore] send: refused an amount of \(value) piconero")
+            throw MoneroCoreError.transactionSendFailed("Invalid amount")
         }
     }
 

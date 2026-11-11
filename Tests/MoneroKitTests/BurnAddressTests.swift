@@ -122,8 +122,9 @@ final class BurnAddressTests: XCTestCase {
         XCTAssertNil(MoneroBase58.decode("zzzzzzzzzzz"), "a block over 64 bits")
     }
 
-    /// The send check refuses a burn address.
-    func testCheckSendRefusesBurnAddresses() throws {
+    /// The send check refuses a burn address and an amount of 0 or less
+    /// (wallet2 reads 0 as "send all"); `.all` stays the only sweep.
+    func testCheckSendRefusesBurnAddressesAndZeroAmounts() throws {
         let real = try Self.realKeys()
         for burn in [NullKeyAddress.mainnet, Self.abbeyAddress,
                      TestAddress.encode(tag: 0x13, spend: Self.zeroKey, view: Self.zeroKey, paymentId: Self.paymentId),
@@ -131,6 +132,8 @@ final class BurnAddressTests: XCTestCase {
             XCTAssertEqual(sendFailure { try MoneroCore.checkSend(to: burn, amount: .value(1_000_000_000)) }, "Invalid address")
             XCTAssertEqual(sendFailure { try MoneroCore.checkSend(to: burn, amount: .all) }, "Invalid address")
         }
+        XCTAssertEqual(sendFailure { try MoneroCore.checkSend(to: real.address, amount: .value(0)) }, "Invalid amount")
+        XCTAssertEqual(sendFailure { try MoneroCore.checkSend(to: real.address, amount: .value(-1)) }, "Invalid amount")
         XCTAssertNoThrow(try MoneroCore.checkSend(to: real.address, amount: .value(1)))
         XCTAssertNoThrow(try MoneroCore.checkSend(to: real.address, amount: .all))
     }
@@ -149,6 +152,8 @@ final class BurnAddressTests: XCTestCase {
         let real = try Self.realKeys()
         XCTAssertEqual(sendFailure { _ = try kit.prepareSend(to: NullKeyAddress.mainnet, amount: .value(1), memo: nil) }, "Invalid address")
         XCTAssertEqual(sendFailure { _ = try kit.send(to: Self.abbeyAddress, amount: .all, memo: nil) }, "Invalid address")
+        XCTAssertEqual(sendFailure { _ = try kit.prepareSend(to: real.address, amount: .value(0), memo: nil) }, "Invalid amount")
+        XCTAssertEqual(sendFailure { _ = try kit.send(to: real.address, amount: .value(0), memo: nil) }, "Invalid amount")
     }
 
     private func sendFailure(_ work: () throws -> Void) -> String? {
@@ -195,8 +200,8 @@ extension BurnAddressTests {
     // MARK: - Regtest
 
     /// On the local regtest chain (no real funds), with a funded wallet:
-    /// the kit refuses each burn address before wallet2 builds anything,
-    /// and the balance stays whole. Then wallet2 itself,
+    /// the kit refuses each burn address and an amount of 0 before wallet2
+    /// builds anything, and the balance stays whole. Then wallet2 itself,
     /// on the same funded wallet file, refuses each burn address
     /// ("Invalid destination address"). Nothing is committed.
     func testFundedWalletNeverBuildsATransactionToABurnAddress() throws {
@@ -232,6 +237,8 @@ extension BurnAddressTests {
             XCTAssertEqual(sendFailure { _ = try kit.prepareSend(to: burn, amount: .all, memo: nil) }, "Invalid address", name)
             XCTAssertEqual(sendFailure { _ = try kit.send(to: burn, amount: .all, memo: nil) }, "Invalid address", name)
         }
+        XCTAssertEqual(sendFailure { _ = try kit.prepareSend(to: regtest.faucetAddress, amount: .value(0), memo: nil) }, "Invalid amount")
+        XCTAssertEqual(sendFailure { _ = try kit.send(to: regtest.faucetAddress, amount: .value(0), memo: nil) }, "Invalid amount")
         // Control: a real recipient builds (never committed).
         let control = try kit.prepareSend(to: regtest.faucetAddress, amount: .value(1_000_000_000), memo: nil)
         XCTAssertEqual(control.amount, 1_000_000_000)

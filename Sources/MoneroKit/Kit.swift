@@ -561,7 +561,8 @@ public class Kit {
     /// the commit, and a transaction that is never committed is dropped.
     /// A hardware wallet signs on the device here.
     /// Throws `MoneroCoreError.transactionSendFailed` for a burn address
-    /// (`NullKeyAddress.isNullKey`), before anything is built.
+    /// (`NullKeyAddress.isNullKey`) or an amount of 0 or less, before
+    /// anything is built.
     public func prepareSend(to address: String, amount: SendAmount, priority: SendPriority = .default, memo: String?) throws -> PreparedTransaction {
         try MoneroCore.checkSend(to: address, amount: amount)
         return try onLifecycleQueue { try moneroCore.prepareSend(to: address, amount: amount, priority: priority, memo: memo) }
