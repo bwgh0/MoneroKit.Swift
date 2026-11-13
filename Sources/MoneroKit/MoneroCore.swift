@@ -368,6 +368,13 @@ class MoneroCore {
         }
         walletFileUsesPassword = usesPassword
 
+        // Before the first refresh: wallet2 grows its address table at once
+        // when the value goes up. Only for a wallet whose keys loaded: the
+        // call computes keys from them.
+        if walletOpenedCleanly, let lookahead = Self.subaddressLookaheadAfterOpen(for: wallet) {
+            MONERO_Wallet_setSubaddressLookahead(walletPtr, lookahead.major, lookahead.minor)
+        }
+
         // Set wallet pointer immediately after recovery — address derivation
         // only needs the wallet2 object, not a daemon connection.
         walletPointer = walletPtr
@@ -592,7 +599,7 @@ class MoneroCore {
                 networkType.rawValue,
                 (deviceName as NSString).utf8String,
                 restoreHeight,
-                "5:20",
+                Self.deviceSubaddressLookaheadArgument,
                 "",
                 "",
                 1
@@ -600,6 +607,30 @@ class MoneroCore {
         }
 
         return recoveredWalletPtr
+    }
+
+    /// wallet2's subaddress lookahead of a device (Trezor) wallet: accounts
+    /// and addresses past the last used one that the scan knows. Receive
+    /// makes addresses on the view wallet (50 x 200) and stops 190 past the
+    /// last paid one, so the device wallet needs 200 too. With wallet2's own
+    /// 5 x 20 it never saw a payment to an address 20 or more places ahead,
+    /// and no Trezor send could spend it. A Trezor wallet holds the view
+    /// key, so wallet2 computes these keys on the phone: no device prompt.
+    /// Keep the second number at 200 or less: at create wallet2 takes a
+    /// value above its default before the keys exist.
+    static let deviceSubaddressLookahead: (major: UInt32, minor: UInt32) = (5, 200)
+
+    /// The value for `MONERO_WalletManager_createWalletFromDevice`.
+    static var deviceSubaddressLookaheadArgument: String {
+        "\(deviceSubaddressLookahead.major):\(deviceSubaddressLookahead.minor)"
+    }
+
+    /// The lookahead to set after each open, or nil to keep wallet2's. The
+    /// keys file of a device wallet made before this rule holds 5 x 20, and
+    /// wallet2 reads that at each open.
+    static func subaddressLookaheadAfterOpen(for wallet: MoneroWallet) -> (major: UInt32, minor: UInt32)? {
+        if case .trezor = wallet { return deviceSubaddressLookahead }
+        return nil
     }
 
     /// Connect wallet to daemon. Requires wallet to be opened first via openWallet().

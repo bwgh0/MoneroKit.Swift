@@ -857,3 +857,123 @@ private struct Regtest {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }
+
+/// IK1: Receive makes addresses on the view wallet, up to 190 past the last
+/// paid one. A Trezor send runs on the device wallet, a second wallet2 file.
+/// wallet2 gave that file the lookahead 5 x 20, so it never saw a payment to
+/// an address 20 or more places ahead, and no Trezor send could spend it.
+final class DeviceLookaheadTests: XCTestCase {
+
+    private var tempDir: URL!
+    private let secret = String(repeating: "a1", count: 32)
+
+    override func setUpWithError() throws {
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DeviceLookaheadTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
+    }
+
+    /// A device wallet file as wallet2 makes it with no larger value: the
+    /// keys file holds 5 x 20, and no cache is there yet, so wallet2 builds
+    /// the address table from the keys file at the next open. A software
+    /// wallet stands in for the Trezor: the table rule is the same.
+    /// Returns the primary address and address 150.
+    private func makeFileWithTheOldLookahead(at path: String, refreshFrom height: UInt64) throws -> (primary: String, address150: String) {
+        let wm = MONERO_WalletManagerFactory_getWalletManager()
+        let w = try XCTUnwrap(MONERO_WalletManager_createWallet(wm, path, secret, "English", NetworkType.mainnet.rawValue))
+        defer { MONERO_WalletManager_closeWallet(wm, w, false) }
+        XCTAssertEqual(MONERO_Wallet_status(w), 0)
+        let primary = try XCTUnwrap(stringFromCString(MONERO_Wallet_address(w, 0, 0)))
+        let address150 = try XCTUnwrap(stringFromCString(MONERO_Wallet_address(w, 0, 150)))
+        MONERO_Wallet_setRefreshFromBlockHeight(w, height)
+        MONERO_Wallet_setSubaddressLookahead(w, 5, 20)
+        // A password change writes the keys file again, with 5 x 20 in it.
+        XCTAssertTrue(MONERO_Wallet_setPassword(w, secret))
+        try FileManager.default.removeItem(atPath: path)
+        return (primary, address150)
+    }
+
+    /// Scans to the regtest tip and returns the balance of account 0.
+    private func balanceAfterSync(_ w: UnsafeMutableRawPointer, tip: UInt64) -> UInt64 {
+        MONERO_Wallet_startRefresh(w)
+        // wallet2 keeps the daemon height for up to 30 s, so a refresh right
+        // after new blocks can stop short of them.
+        let deadline = Date().addingTimeInterval(120)
+        while MONERO_Wallet_blockChainHeight(w) < tip, Date() < deadline {
+            XCTAssertTrue(MONERO_Wallet_refresh(w), stringFromCString(MONERO_Wallet_errorString(w)) ?? "")
+            if MONERO_Wallet_blockChainHeight(w) < tip { Thread.sleep(forTimeInterval: 5) }
+        }
+        XCTAssertGreaterThanOrEqual(MONERO_Wallet_blockChainHeight(w), tip, "the wallet did not sync to the regtest tip")
+        MONERO_Wallet_pauseRefresh(w)
+        return MONERO_Wallet_balance(w, 0)
+    }
+
+    func testADeviceWalletIsMadeWithTheLookaheadThatReceiveNeeds() {
+        XCTAssertEqual(MoneroCore.deviceSubaddressLookahead.major, 5)
+        XCTAssertEqual(MoneroCore.deviceSubaddressLookahead.minor, 200)
+        XCTAssertEqual(MoneroCore.deviceSubaddressLookaheadArgument, "5:200")
+    }
+
+    func testOnlyADeviceWalletGetsTheLookaheadAfterAnOpen() {
+        let device = MoneroCore.subaddressLookaheadAfterOpen(for: .trezor(deviceName: "Trezor"))
+        XCTAssertEqual(device?.major, 5)
+        XCTAssertEqual(device?.minor, 200)
+        let words = Array(repeating: "abandon", count: 23) + ["art"]
+        XCTAssertNil(MoneroCore.subaddressLookaheadAfterOpen(for: .bip39(seed: words, passphrase: "")))
+        XCTAssertNil(MoneroCore.subaddressLookaheadAfterOpen(for: .legacy(seed: words, passphrase: "")))
+        XCTAssertNil(MoneroCore.subaddressLookaheadAfterOpen(for: .polyseed(seed: words, passphrase: "")))
+        XCTAssertNil(MoneroCore.subaddressLookaheadAfterOpen(for: .watch(address: "4", viewKey: "0")))
+    }
+
+    /// Needs the local regtest chain (`mo regtest status`). No real funds.
+    func testADeviceOpenFindsAPaymentToAddress150OfAFileWithTheOldLookahead() throws {
+        let regtest = try Regtest.require()
+        continueAfterFailure = false
+        let dir = tempDir.appendingPathComponent("monero_core")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("wallet").path
+        let start = try regtest.height()
+        let made = try makeFileWithTheOldLookahead(at: path, refreshFrom: start)
+        let paid: UInt64 = 700_000_000_000
+        try regtest.fund(address: made.address150, atomic: paid)
+        try regtest.mine(blocks: 2)
+        let tip = try regtest.height()
+        let wm = MONERO_WalletManagerFactory_getWalletManager()
+
+        // Control: a plain open of this file does not see the payment. If
+        // this fails, the file is no stand-in and the test proves nothing.
+        let plain = try XCTUnwrap(MONERO_WalletManager_openWallet(wm, path, secret, NetworkType.mainnet.rawValue))
+        XCTAssertEqual(MONERO_Wallet_status(plain), 0)
+        XCTAssertTrue(MONERO_Wallet_init(plain, regtest.walletNode, 0, "", "", false, false, ""))
+        MONERO_Wallet_setRefreshFromBlockHeight(plain, start)
+        let plainBalance = balanceAfterSync(plain, tip: tip)
+        MONERO_WalletManager_closeWallet(wm, plain, false)
+        XCTAssertEqual(plainBalance, 0, "the stand-in file has a larger table than 5 x 20")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path), "the control must leave no cache")
+
+        // The kit's open of a device wallet.
+        let core = MoneroCore(
+            wallet: .trezor(deviceName: "Trezor"),
+            account: 0,
+            walletPath: path,
+            walletPassword: secret,
+            expectedPrimaryAddress: made.primary,
+            node: Node(url: URL(string: regtest.walletNode)!, isTrusted: false),
+            restoreHeight: start,
+            networkType: .mainnet,
+            reachabilityManager: ReachabilityManager(),
+            logger: nil,
+            moneroCoreLogLevel: nil
+        )
+        core.prepare()
+        defer { core.stop() }
+        let w = try XCTUnwrap(core.getWalletPointer(), "the device open did not give a wallet")
+        XCTAssertEqual(MONERO_Wallet_status(w), 0)
+        core.connectToDaemon()
+        XCTAssertEqual(balanceAfterSync(w, tip: tip), paid, "the device wallet did not find the payment to address 150")
+    }
+}
