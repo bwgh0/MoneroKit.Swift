@@ -282,8 +282,8 @@ class MoneroCore {
             if openStatus != 0, canRecreate {
                 let msg = recoveredWalletPtr
                     .flatMap { stringFromCString(MONERO_Wallet_errorString($0)) } ?? "open returned null"
-                NSLog("[MoneroCore] ERROR opening existing wallet (status=\(openStatus)): \(msg) — recreating from credentials")
-                logger?.error("Error opening existing wallet (status=\(openStatus)): \(msg) — recreating from credentials")
+                NSLog("[MoneroCore] ERROR opening existing wallet (status=\(openStatus)): \(logSafeWalletError(msg)) — recreating from credentials")
+                logger?.error("Error opening existing wallet (status=\(openStatus)): \(logSafeWalletError(msg)) — recreating from credentials")
 
                 if let brokenPtr = recoveredWalletPtr {
                     // store=false: never let a keyless wallet object overwrite
@@ -308,8 +308,8 @@ class MoneroCore {
         guard let walletPtr = recoveredWalletPtr else {
             let errorCStr = MONERO_WalletManager_errorString(walletManagerPointer)
             let msg = stringFromCString(errorCStr) ?? "Unknown recovery error"
-            NSLog("[MoneroCore] ERROR recovering wallet: \(msg)")
-            logger?.error("Error recovering wallet: \(msg)")
+            NSLog("[MoneroCore] ERROR recovering wallet: \(logSafeWalletError(msg))")
+            logger?.error("Error recovering wallet: \(logSafeWalletError(msg))")
             throw MoneroCoreError.walletStatusError(msg)
         }
 
@@ -317,8 +317,8 @@ class MoneroCore {
         if walletStatus != 0 {
             let errorCStr = MONERO_Wallet_errorString(walletPtr)
             let msg = stringFromCString(errorCStr) ?? "Unknown wallet error"
-            NSLog("[MoneroCore] Wallet status after creation: status=\(walletStatus), error=\(msg)")
-            logger?.error("Wallet status after creation: \(walletStatus) \(msg)")
+            NSLog("[MoneroCore] Wallet status after creation: status=\(walletStatus), error=\(logSafeWalletError(msg))")
+            logger?.error("Wallet status after creation: \(walletStatus) \(logSafeWalletError(msg))")
 
             // Only a device-bound wallet may keep a pointer in an error
             // state: createWalletFromDevice legitimately returns one when
@@ -1596,4 +1596,12 @@ protocol MoneroCoreDelegate: AnyObject {
     func subAddresssesDidChange(subAddresses: [MoneroCore.SubAddress])
     func walletStateDidChange(state: WalletState)
     func restoreHeightUpdated(height: UInt64)
+}
+
+/// wallet2's open or create error for a log line. A Trezor mismatch text ends
+/// with "Device address: ... " and the wallet's full addresses, and no log line
+/// may hold a wallet address (R-IG3). The thrown error keeps the full text.
+func logSafeWalletError(_ text: String) -> String {
+    guard let marker = text.range(of: "Device address:", options: .caseInsensitive) else { return text }
+    return String(text[..<marker.lowerBound]).trimmingCharacters(in: .whitespaces) + " [addresses removed]"
 }
