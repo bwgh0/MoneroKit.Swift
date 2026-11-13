@@ -649,6 +649,99 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertTrue(fullyOpens(path, secret))
     }
 
+    // MARK: - The files reach the disk before the backup goes (R-IA4)
+
+    /// The keys file and the cache of the backup.
+    private func backupBytes(_ path: String) throws -> [Data] {
+        let backup = URL(fileURLWithPath: backupPath(path))
+        return [try Data(contentsOf: backup.appendingPathComponent("wallet.keys")), try Data(contentsOf: backup.appendingPathComponent("wallet"))]
+    }
+
+    /// wallet2 writes with no sync, so a power cut right after the re-key
+    /// can lose the new files. The backup is the only other copy: it goes
+    /// only after the new files and their folder are on the disk.
+    func testTheRekeyedFilesAreSyncedBeforeTheBackupGoes() throws {
+        let path = try walletPath("sync-before-remove")
+        _ = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let before = try fileBytes(path)
+
+        let realSync = WalletFileRekey.syncToDisk
+        defer { WalletFileRekey.syncToDisk = realSync }
+        var synced: [String] = []
+        var backupWasWhole = true
+        var liveWasRekeyed = true
+        WalletFileRekey.syncToDisk = { url in
+            if (try? self.backupBytes(path)) != before { backupWasWhole = false }
+            if !self.opens(path, self.secret) || self.opens(path, self.legacyId) { liveWasRekeyed = false }
+            synced.append(url.lastPathComponent)
+            return realSync(url)
+        }
+
+        XCTAssertNotNil(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId))
+        XCTAssertEqual(synced, ["wallet.keys", "wallet", "monero_core"], "the keys file, the cache, then the folder")
+        XCTAssertTrue(backupWasWhole, "the backup must be whole at each sync")
+        XCTAssertTrue(liveWasRekeyed, "the files to sync are the re-keyed ones")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)), "no backup after a good sync")
+        XCTAssertTrue(fullyOpens(path, secret))
+    }
+
+    /// A sync that fails keeps the backup. The wallet still opens, and the
+    /// next open with a working sync removes the backup.
+    func testAFailedSyncKeepsTheBackupAndTheNextOpenSettlesIt() throws {
+        let path = try walletPath("sync-fails")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let before = try fileBytes(path)
+
+        let realSync = WalletFileRekey.syncToDisk
+        defer { WalletFileRekey.syncToDisk = realSync }
+        WalletFileRekey.syncToDisk = { _ in false }
+
+        // The re-key itself worked: the wallet opens with the new password.
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertTrue(fullyOpens(path, secret))
+        XCTAssertFalse(opens(path, legacyId))
+        XCTAssertEqual(try backupBytes(path), before, "the backup must stay whole when the sync fails")
+        let rekeyedKeys = try fileBytes(path)[0]
+
+        // The next open finds the backup next to files that open. The sync
+        // still fails: the backup stays, and nothing goes back.
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertEqual(try backupBytes(path), before, "the open removed the backup with no sync")
+        XCTAssertEqual(try fileBytes(path)[0], rekeyedKeys, "the backup went back over files that open")
+
+        // A working sync: the backup goes and the re-keyed files stay.
+        WalletFileRekey.syncToDisk = realSync
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+        XCTAssertTrue(fullyOpens(path, secret))
+        XCTAssertFalse(opens(path, legacyId))
+        XCTAssertEqual(try fileBytes(path)[0], rekeyedKeys)
+        XCTAssertEqual(movedAside(path), [])
+    }
+
+    /// The files that went back from the backup are copies with no sync:
+    /// the backup stays until they are on the disk.
+    func testABackupThatWentBackStaysUntilTheFilesAreSynced() throws {
+        let path = try walletPath("sync-after-restore")
+        _ = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let before = try fileBytes(path)
+        let files = WalletFileRekey.Files(walletPath: path)
+        XCTAssertTrue(WalletFileRekey.makeBackup(files))
+        changePassword(path, from: legacyId, to: secret)
+
+        let realSync = WalletFileRekey.syncToDisk
+        defer { WalletFileRekey.syncToDisk = realSync }
+        WalletFileRekey.syncToDisk = { _ in false }
+        XCTAssertTrue(WalletFileRekey.restoreBackup(files), "the files went back")
+        XCTAssertEqual(try fileBytes(path), before)
+        XCTAssertEqual(try backupBytes(path), before, "the backup went with no sync")
+
+        WalletFileRekey.syncToDisk = realSync
+        XCTAssertTrue(WalletFileRekey.restoreBackup(files))
+        XCTAssertEqual(try fileBytes(path), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+    }
+
     // MARK: - Files another app put in the container
 
     /// After the migration the legacy password is refused: a file that

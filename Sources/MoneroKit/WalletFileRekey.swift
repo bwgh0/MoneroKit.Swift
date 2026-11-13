@@ -84,7 +84,8 @@ final class WalletFileGate {
 /// writes leaves the keys under the new password and the cache under the
 /// old one, and neither password opens the pair. So the two files are
 /// copied to `rekey-backup` before the change, and the copy is deleted only
-/// when the new password opens the file and the old one does not. A copy
+/// when the new password opens the file and the old one does not, and the
+/// files are synced to disk (wallet2 writes them with no sync). A copy
 /// that a crash left behind goes back (`recoverInterruptedRekey`) before
 /// the next open when neither password opens the live pair, and the re-key
 /// runs again.
@@ -187,7 +188,9 @@ enum WalletFileRekey {
         let legacyCheck = checkPassword(legacyPassword, keysPath: files.keysPath, walletManager: walletManager)
 
         if changed, status == 0, newCheck == .opens, legacyCheck == .doesNotOpen {
-            removeBackup(files)
+            // The files open with the new password also when the sync fails
+            // and the backup stays.
+            removeBackupAfterSync(files)
             NSLog("[MoneroCore] Wallet password migration done")
             return .rekeyed
         }
@@ -302,6 +305,42 @@ enum WalletFileRekey {
         return free >= 2 * size
     }
 
+    // MARK: - Sync to disk
+
+    /// Ask the system to put `url` (a file or a folder) on the disk, past
+    /// the drive's own cache. False when it could not. A test replaces it.
+    static var syncToDisk: (URL) -> Bool = { url in
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        // F_FULLFSYNC also empties the drive's cache. Not every volume has
+        // it: fsync is the next best.
+        if fcntl(fd, F_FULLFSYNC) == 0 { return true }
+        return fsync(fd) == 0
+    }
+
+    /// wallet2 writes the keys file and the cache with no sync. Before the
+    /// backup goes they are the only copy, so they must be on the disk:
+    /// the keys file, the cache when there is one, then the folder (the
+    /// writes end in renames).
+    static func syncLiveFiles(_ files: Files) -> Bool {
+        guard syncToDisk(files.live(files.keysName)) else { return false }
+        let cache = files.live(files.cacheName)
+        if FileManager.default.fileExists(atPath: cache.path), !syncToDisk(cache) { return false }
+        return syncToDisk(files.directory)
+    }
+
+    /// Remove the backup only when the live files are on the disk. When
+    /// the sync fails the backup stays, and the next open's
+    /// `recoverInterruptedRekey` decides with it.
+    static func removeBackupAfterSync(_ files: Files) {
+        guard syncLiveFiles(files) else {
+            NSLog("[MoneroCore] The wallet files could not be synced to disk: leaving the rekey backup")
+            return
+        }
+        removeBackup(files)
+    }
+
     // MARK: - Backup
 
     /// Copy `wallet.keys` and `wallet` to `backup`. False when a backup is
@@ -339,7 +378,8 @@ enum WalletFileRekey {
 
     /// Put the backup's files in place of the live ones. Each file goes
     /// back through a copy and a rename, so a crash here leaves the whole
-    /// backup for the next try. The backup goes only when every file is back.
+    /// backup for the next try. The backup goes only when every file is back
+    /// and on the disk.
     @discardableResult
     static func restoreBackup(_ files: Files) -> Bool {
         let fm = FileManager.default
@@ -359,7 +399,7 @@ enum WalletFileRekey {
             restored = restored && fm.fileExists(atPath: savedCache.path) && put(savedCache, over: files.live(files.cacheName))
         }
         if restored {
-            removeBackup(files)
+            removeBackupAfterSync(files)
         }
         return restored
     }
@@ -398,7 +438,7 @@ enum WalletFileRekey {
         switch check {
         case .opens:
             NSLog("[MoneroCore] The wallet files open: removing the backup of an interrupted rekey")
-            removeBackup(files)
+            removeBackupAfterSync(files)
         case .doesNotOpen:
             NSLog("[MoneroCore] An interrupted rekey had not finished: putting its backup back")
             restoreBackup(files)
