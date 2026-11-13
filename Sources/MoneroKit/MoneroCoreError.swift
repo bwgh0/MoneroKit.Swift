@@ -25,6 +25,21 @@ public enum MoneroCoreError: Error, LocalizedError {
         }
     }
 
+    private static let partialCommitTail = " transactions went out, then the send stopped"
+
+    /// The text of `transactionCommitFailed` when a send of several
+    /// transactions stopped after a part of them went out.
+    static func partialCommitMessage(sent: Int, total: Int) -> String {
+        "\(sent) of \(total)" + partialCommitTail
+    }
+
+    /// True for the commit error of a send of several transactions that
+    /// stopped after a part of them went out.
+    public var isPartialCommit: Bool {
+        guard case let .transactionCommitFailed(message) = self else { return false }
+        return message.hasSuffix(Self.partialCommitTail)
+    }
+
     static func match(_ errorStr: String) -> MoneroCoreError? {
         let pattern = #"^not enough money to transfer, overall balance only (\d+\.\d+), sent amount \d+\.\d+$"#
 

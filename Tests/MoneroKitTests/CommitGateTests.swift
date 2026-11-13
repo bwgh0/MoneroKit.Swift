@@ -54,6 +54,18 @@ final class CommitGateTests: XCTestCase {
         XCTAssertTrue(calls.all.isEmpty, "a stop after the send: the stop's own abort, no helper")
     }
 
+    /// The app shows its own text for a send that went out in part, so it
+    /// must know this error from every other commit error.
+    func testThePartialCommitErrorIsKnownFromOtherCommitErrors() {
+        let partial = MoneroCoreError.transactionCommitFailed(MoneroCoreError.partialCommitMessage(sent: 2, total: 3))
+        XCTAssertTrue(partial.isPartialCommit)
+        XCTAssertEqual(MoneroCoreError.partialCommitMessage(sent: 2, total: 3), "2 of 3 transactions went out, then the send stopped")
+        XCTAssertFalse(MoneroCoreError.transactionCommitFailed("no connection to daemon").isPartialCommit)
+        XCTAssertFalse(MoneroCoreError.transactionCommitFailed("transaction abc was rejected by daemon with status: Failed").isPartialCommit)
+        XCTAssertFalse(MoneroCoreError.transactionSendFailed(MoneroCoreError.partialCommitMessage(sent: 1, total: 2)).isPartialCommit)
+        XCTAssertFalse(MoneroCoreError.walletNotInitialized.isPartialCommit)
+    }
+
     func testANewStartLetsSendsThroughAgain() {
         let gate = CommitGate { _ in }
         gate.close()
