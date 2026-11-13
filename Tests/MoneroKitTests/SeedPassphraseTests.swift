@@ -201,6 +201,30 @@ final class SeedPassphraseTests: XCTestCase {
         XCTAssertEqual(address(wallet), Self.polyseedAddress)
     }
 
+    /// A Polyseed opened as it is (no passphrase applied) makes the wallet
+    /// of `polyseedWalletKey`. That holds for plain words, and for encrypted
+    /// words opened with no passphrase: a wallet of the still-encrypted
+    /// data, which is not the wallet of the decrypted words.
+    func testPolyseedWalletKeyIsTheKeyWallet2Makes() throws {
+        var addresses: [String: String] = [:]
+        for (label, phrase) in [("plain", Self.polyseedWords), ("encrypted", Self.polyseedEncrypted)] {
+            let asItIs = try open(MONERO_WalletManager_createWalletFromPolyseed(
+                wm, path("polyseed-as-it-is-\(label)"), "pw", 0, phrase, "", false, 0, 1
+            ), "polyseed as it is, \(label)")
+            let key = try XCTUnwrap(hex(SeedPassphrase.polyseedWalletKey(phrase)), label)
+            let fromKey = try open(MONERO_WalletManager_createDeterministicWalletFromSpendKey(
+                wm, path("polyseed-key-\(label)"), "pw", "English", 0, 0, key, 1
+            ), "key wallet, \(label)")
+            XCTAssertFalse(address(asItIs).isEmpty, label)
+            XCTAssertEqual(address(fromKey), address(asItIs), label)
+            XCTAssertEqual(seed(fromKey), seed(asItIs), "\(label): the same 25 words")
+            addresses[label] = address(asItIs)
+        }
+        XCTAssertEqual(addresses["plain"], Self.polyseedAddress)
+        XCTAssertNotEqual(addresses["encrypted"], Self.polyseedAddress, "not the wallet of the decrypted words")
+        XCTAssertNil(SeedPassphrase.polyseedWalletKey("raven tail swear"))
+    }
+
     /// Feather (and Cake, for a plain phrase): the wallet2 offset on the
     /// keygen key. wallet2's own polyseed passphrase path agrees with the
     /// reference, and so does the in-memory derivation.

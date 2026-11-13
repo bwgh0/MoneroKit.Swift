@@ -75,6 +75,16 @@ public enum SeedPassphrase {
         return MONERO_polyseed_keygen(phrase, &out) ? out : nil
     }
 
+    /// The secret spend key of the wallet that wallet2 makes from a Polyseed
+    /// phrase as it is, with no passphrase applied: the keygen key, reduced.
+    /// For an encrypted phrase this is the wallet of the still-encrypted
+    /// data, the one a restore with no passphrase opens. Nil when the phrase
+    /// does not decode.
+    public static func polyseedWalletKey(_ phrase: String) -> [UInt8]? {
+        guard let key = polyseedSpendKey(phrase) else { return nil }
+        return reduceECKey(key)
+    }
+
     /// The BIP39 spend key with a passphrase (PBKDF2 salt
     /// "mnemonic" + NFKD(passphrase), then m/44'/128'/0'/0/0 mod l), as
     /// 32 little-endian bytes.
