@@ -497,6 +497,158 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertEqual(movedAside(path), [])
     }
 
+    /// A kill in the middle of the backup removal left one of its two
+    /// copies, next to files that the legacy password still opens.
+    func testHalfABackupDoesNotBlockTheRekey() throws {
+        for (name, gone) in [("half-backup-no-cache", "wallet"), ("half-backup-no-keys", "wallet.keys")] {
+            let path = try walletPath(name)
+            let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+            XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+            try FileManager.default.removeItem(atPath: backupPath(path) + "/" + gone)
+
+            XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address, name)
+            XCTAssertTrue(fullyOpens(path, secret), "\(name): the re-key did not run")
+            XCTAssertFalse(opens(path, legacyId), name)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)), "\(name): the half backup stays")
+            XCTAssertEqual(movedAside(path), [], name)
+        }
+    }
+
+    /// The removal leaves nothing, also over what an earlier kill left.
+    func testTheBackupRemovalLeavesNoFolder() throws {
+        let path = try walletPath("removal")
+        _ = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let files = WalletFileRekey.Files(walletPath: path)
+        XCTAssertTrue(WalletFileRekey.makeBackup(files))
+        try FileManager.default.createDirectory(at: files.stagedBackup, withIntermediateDirectories: false)
+        try Data([1]).write(to: files.stagedBackup.appendingPathComponent("wallet"))
+
+        WalletFileRekey.removeBackup(files)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.backup.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.stagedBackup.path))
+    }
+
+    private static let cacheNoteKey = "test.note"
+
+    /// Opens the files at `path` in full and stores `note` in the cache.
+    private func storeCacheNote(_ note: String, path: String, password: String) {
+        let manager = MONERO_WalletManagerFactory_getWalletManager()
+        guard let ptr = MONERO_WalletManager_openWallet(manager, path, password, NetworkType.mainnet.rawValue) else { return XCTFail("no wallet") }
+        XCTAssertEqual(MONERO_Wallet_status(ptr), 0)
+        XCTAssertTrue(MONERO_Wallet_setCacheAttribute(ptr, Self.cacheNoteKey, note))
+        MONERO_WalletManager_closeWallet(manager, ptr, true)
+    }
+
+    private func cacheNote(path: String, password: String) -> String? {
+        let manager = MONERO_WalletManagerFactory_getWalletManager()
+        guard let ptr = MONERO_WalletManager_openWallet(manager, path, password, NetworkType.mainnet.rawValue) else { return nil }
+        defer { MONERO_WalletManager_closeWallet(manager, ptr, false) }
+        guard MONERO_Wallet_status(ptr) == 0 else { return nil }
+        return MONERO_Wallet_getCacheAttribute(ptr, Self.cacheNoteKey).map { String(cString: $0) }
+    }
+
+    /// A backup outlived its re-key (the files did not go back, the disk
+    /// was full) and the wallet ran on under the legacy password. The old
+    /// copy must never go over the cache that the wallet stored since.
+    func testABackupThatOutlivedItsRekeyNeverReplacesANewerCache() throws {
+        let path = try walletPath("stale-backup")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+        storeCacheNote("stored after the backup", path: path, password: legacyId)
+
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertEqual(cacheNote(path: path, password: secret), "stored after the backup", "the old cache went over the newer one")
+        XCTAssertFalse(opens(path, legacyId))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+        XCTAssertEqual(movedAside(path), [])
+    }
+
+    /// The files of `testCrashBetweenTheKeysAndTheCacheWriteKeepsTheWalletOpenable`:
+    /// the keys file under the new password, the cache under the legacy one.
+    private func cutOffBetweenTheKeysAndTheCache(_ name: String) throws -> String {
+        let path = try walletPath(name)
+        _ = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let copy = try walletPath(name + "-copy")
+        try FileManager.default.copyItem(atPath: path, toPath: copy)
+        try FileManager.default.copyItem(atPath: path + ".keys", toPath: copy + ".keys")
+        changePassword(copy, from: legacyId, to: secret)
+        XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+        XCTAssertEqual(rename(copy + ".keys", path + ".keys"), 0)
+        return path
+    }
+
+    /// The recovery as it runs for a device wallet. No test can make a
+    /// device wallet's keys file, so the test says that the file is one.
+    private func recoverAsADeviceWallet(_ path: String) throws {
+        let manager = try XCTUnwrap(MONERO_WalletManagerFactory_getWalletManager())
+        secret.withCString { password in
+            legacyId.withCString { legacy in
+                WalletFileRekey.recoverInterruptedRekey(files: .init(walletPath: path), password: password, legacyPassword: legacy, networkType: .mainnet, walletManager: manager, deviceWallet: true)
+            }
+        }
+    }
+
+    /// A device wallet's open talks to the device, so the recovery cannot
+    /// open it. Its keys file under the new password does not say that
+    /// wallet2 wrote the cache too.
+    func testADeviceWalletCutOffBetweenTheKeysAndTheCacheGetsItsBackupBack() throws {
+        let path = try cutOffBetweenTheKeysAndTheCache("device-cut-off")
+        XCTAssertFalse(fullyOpens(path, secret), "the test does not make the half-written state")
+
+        try recoverAsADeviceWallet(path)
+        XCTAssertTrue(fullyOpens(path, legacyId), "the backup went and the cache no longer opens")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+    }
+
+    /// wallet2 wrote both files of a device wallet, then the app died
+    /// before the backup went.
+    func testADeviceWalletWhoseRekeyFinishedKeepsTheNewFiles() throws {
+        let path = try walletPath("device-finished")
+        _ = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        XCTAssertTrue(WalletFileRekey.makeBackup(.init(walletPath: path)))
+        changePassword(path, from: legacyId, to: secret)
+
+        try recoverAsADeviceWallet(path)
+        XCTAssertTrue(fullyOpens(path, secret), "the backup went back over the re-keyed files")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+    }
+
+    // MARK: - Free space
+
+    /// On a full disk the keys write can work and the cache write can
+    /// fail. With too little free space the re-key does not start, and the
+    /// next open with room runs it.
+    func testNoRekeyStartsWithTooLittleFreeSpace() throws {
+        let path = try walletPath("no-room")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let keysBefore = try Data(contentsOf: URL(fileURLWithPath: path + ".keys"))
+        let needed = try fileBytes(path).reduce(0) { $0 + Int64($1.count) } * 2
+        let realFreeBytes = WalletFileRekey.freeBytes
+        defer { WalletFileRekey.freeBytes = realFreeBytes }
+
+        WalletFileRekey.freeBytes = { _ in needed - 1 }
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path + ".keys")), keysBefore, "the re-key started")
+        XCTAssertTrue(opens(path, legacyId))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+
+        WalletFileRekey.freeBytes = realFreeBytes
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertTrue(fullyOpens(path, secret))
+        XCTAssertFalse(opens(path, legacyId))
+    }
+
+    /// No answer about the free space never stops a re-key.
+    func testUnknownFreeSpaceDoesNotStopTheRekey() throws {
+        let path = try walletPath("room-unknown")
+        _ = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let realFreeBytes = WalletFileRekey.freeBytes
+        defer { WalletFileRekey.freeBytes = realFreeBytes }
+        WalletFileRekey.freeBytes = { _ in nil }
+        XCTAssertNotNil(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId))
+        XCTAssertTrue(fullyOpens(path, secret))
+    }
+
     // MARK: - Files another app put in the container
 
     /// After the migration the legacy password is refused: a file that

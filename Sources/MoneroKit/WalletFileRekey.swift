@@ -85,8 +85,9 @@ final class WalletFileGate {
 /// old one, and neither password opens the pair. So the two files are
 /// copied to `rekey-backup` before the change, and the copy is deleted only
 /// when the new password opens the file and the old one does not. A copy
-/// that a crash left behind is put back (`recoverInterruptedRekey`) before
-/// the next open, and the re-key runs again.
+/// that a crash left behind goes back (`recoverInterruptedRekey`) before
+/// the next open when neither password opens the live pair, and the re-key
+/// runs again.
 enum WalletFileRekey {
     static let backupFolderName = "rekey-backup"
     /// In the backup: the cache file did not exist when the backup was made.
@@ -101,7 +102,8 @@ enum WalletFileRekey {
         var cacheName: String { URL(fileURLWithPath: walletPath).lastPathComponent }
         var keysName: String { cacheName + ".keys" }
         var backup: URL { directory.appendingPathComponent(WalletFileRekey.backupFolderName, isDirectory: true) }
-        /// A backup being copied. It counts only once renamed to `backup`.
+        /// A backup being copied, or one being deleted. It counts only
+        /// while its name is `backup`.
         var stagedBackup: URL { directory.appendingPathComponent(WalletFileRekey.backupFolderName + ".partial", isDirectory: true) }
 
         func live(_ name: String) -> URL { directory.appendingPathComponent(name) }
@@ -136,6 +138,11 @@ enum WalletFileRekey {
         }
     }
 
+    /// True when the backup holds a cache and the live cache has its bytes.
+    private static func cacheIsTheBackupCopy(_ files: Files) -> Bool {
+        FileManager.default.contentsEqual(atPath: files.backup.appendingPathComponent(files.cacheName).path, andPath: files.walletPath)
+    }
+
     private static func canRead(_ path: String) -> Bool {
         (try? Data(contentsOf: URL(fileURLWithPath: path))) != nil
     }
@@ -165,6 +172,10 @@ enum WalletFileRekey {
         legacyPassword: UnsafePointer<CChar>,
         walletManager: UnsafeMutableRawPointer
     ) -> Outcome {
+        guard hasRoom(for: files) else {
+            NSLog("[MoneroCore] Rekey not started: too little free space")
+            return .notStarted
+        }
         guard makeBackup(files) else {
             NSLog("[MoneroCore] Rekey not started: the backup copy failed")
             return .notStarted
@@ -207,7 +218,7 @@ enum WalletFileRekey {
             }
         }
 
-        recoverInterruptedRekey(files: files, password: cPassword, networkType: networkType, walletManager: walletManager)
+        recoverInterruptedRekey(files: files, password: cPassword, legacyPassword: cLegacy, networkType: networkType, walletManager: walletManager)
 
         guard FileManager.default.fileExists(atPath: files.keysPath) else { return .noWalletFile }
         // A file that cannot be read gives .unreadable, and nothing is written.
@@ -272,6 +283,25 @@ enum WalletFileRekey {
         return address
     }
 
+    // MARK: - Free space
+
+    /// The free bytes of the volume that holds `url`, or nil when the
+    /// system gives no answer. A test replaces it.
+    static var freeBytes: (URL) -> Int64? = { url in
+        ((try? FileManager.default.attributesOfFileSystem(forPath: url.path))?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
+
+    /// The backup copies both files and wallet2 writes both again. On a
+    /// full disk the keys write can work and the cache write can fail, so
+    /// with less free space than 2 times their size no re-key starts.
+    static func hasRoom(for files: Files) -> Bool {
+        guard let free = freeBytes(files.directory) else { return true }
+        let size = [files.keysPath, files.walletPath].reduce(Int64(0)) { sum, path in
+            sum + (((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+        return free >= 2 * size
+    }
+
     // MARK: - Backup
 
     /// Copy `wallet.keys` and `wallet` to `backup`. False when a backup is
@@ -296,9 +326,15 @@ enum WalletFileRekey {
         }
     }
 
+    /// One rename takes the backup out of use, then the delete runs: a
+    /// kill in the middle of the delete leaves no half backup.
     static func removeBackup(_ files: Files) {
-        try? FileManager.default.removeItem(at: files.backup)
-        try? FileManager.default.removeItem(at: files.stagedBackup)
+        let fm = FileManager.default
+        try? fm.removeItem(at: files.stagedBackup)
+        if rename(files.backup.path, files.stagedBackup.path) != 0 {
+            try? fm.removeItem(at: files.backup)
+        }
+        try? fm.removeItem(at: files.stagedBackup)
     }
 
     /// Put the backup's files in place of the live ones. Each file goes
@@ -341,18 +377,27 @@ enum WalletFileRekey {
     }
 
     /// A re-key that a crash stopped left a backup. When the live files
-    /// open with `password` (wallet2 wrote both), the backup goes. Else it
-    /// goes back in place of the live files. Call before any wallet2 object
-    /// opens these files.
-    static func recoverInterruptedRekey(files: Files, password: UnsafePointer<CChar>, networkType: NetworkType, walletManager: UnsafeMutableRawPointer) {
+    /// open with `password` (wallet2 wrote both), the backup goes. It goes
+    /// too when they open with `legacyPassword` (wallet2 wrote none, or the
+    /// wallet ran on and stored a newer cache): the open that follows
+    /// re-keys them again. Only files that open with neither get the
+    /// backup back. Call before any wallet2 object opens these files.
+    /// `deviceWallet` is for tests, which cannot make a device wallet's file.
+    static func recoverInterruptedRekey(files: Files, password: UnsafePointer<CChar>, legacyPassword: UnsafePointer<CChar>? = nil, networkType: NetworkType, walletManager: UnsafeMutableRawPointer, deviceWallet: Bool? = nil) {
         let fm = FileManager.default
-        // A copy that never finished: the re-key never started.
+        // A copy that never finished (the re-key never started), or a
+        // backup whose delete a kill stopped.
         try? fm.removeItem(at: files.stagedBackup)
         guard fm.fileExists(atPath: files.backup.path) else { return }
 
-        switch liveFilesOpen(files: files, password: password, networkType: networkType, walletManager: walletManager) {
+        var check = liveFilesOpen(files: files, password: password, networkType: networkType, walletManager: walletManager, deviceWallet: deviceWallet)
+        if check == .doesNotOpen, let legacyPassword {
+            let legacyCheck = liveFilesOpen(files: files, password: legacyPassword, legacy: true, networkType: networkType, walletManager: walletManager, deviceWallet: deviceWallet)
+            if legacyCheck != .doesNotOpen { check = legacyCheck }
+        }
+        switch check {
         case .opens:
-            NSLog("[MoneroCore] An interrupted rekey had finished: removing its backup")
+            NSLog("[MoneroCore] The wallet files open: removing the backup of an interrupted rekey")
             removeBackup(files)
         case .doesNotOpen:
             NSLog("[MoneroCore] An interrupted rekey had not finished: putting its backup back")
@@ -363,15 +408,23 @@ enum WalletFileRekey {
         }
     }
 
-    private static func liveFilesOpen(files: Files, password: UnsafePointer<CChar>, networkType: NetworkType, walletManager: UnsafeMutableRawPointer) -> PasswordCheck {
+    /// `legacy`: `password` is the one from before the re-key.
+    private static func liveFilesOpen(files: Files, password: UnsafePointer<CChar>, legacy: Bool = false, networkType: NetworkType, walletManager: UnsafeMutableRawPointer, deviceWallet: Bool? = nil) -> PasswordCheck {
         // No live keys file: the backup is the wallet.
         guard FileManager.default.fileExists(atPath: files.keysPath) else { return .doesNotOpen }
         let check = checkPassword(password, keysPath: files.keysPath, walletManager: walletManager)
         guard check == .opens else { return check }
-        // A device wallet's open talks to the device: its keys file decides.
-        let device = MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, password, 1)
+        let device = deviceWallet.map { $0 ? 1 : 0 } ?? MONERO_WalletManager_queryWalletDevice(walletManager, files.keysPath, password, 1)
         if device < 0 { return .unreadable }
-        if device != 0 { return .opens }
+        if device != 0 {
+            // A device wallet's open talks to the device, so the files
+            // decide. wallet2 writes the keys file first, then the cache
+            // through one rename: a cache that is still the backup's copy
+            // was not re-keyed, and the backup goes back. Under the legacy
+            // password nothing tells a newer cache from a re-keyed one: the
+            // backup goes back, as before.
+            return legacy || cacheIsTheBackupCopy(files) ? .doesNotOpen : .opens
+        }
         guard let walletPtr = MONERO_WalletManager_openWallet(walletManager, files.walletPath, password, networkType.rawValue) else { return .doesNotOpen }
         let opened = MONERO_Wallet_status(walletPtr) == 0
         MONERO_WalletManager_closeWallet(walletManager, walletPtr, false)

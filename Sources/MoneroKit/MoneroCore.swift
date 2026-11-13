@@ -219,7 +219,7 @@ class MoneroCore {
             // A re-key that a crash stopped left a backup: finish or undo it
             // before wallet2 reads the files.
             if let cWalletPassword {
-                WalletFileRekey.recoverInterruptedRekey(files: walletFiles, password: cWalletPassword, networkType: networkType, walletManager: walletManagerPointer)
+                WalletFileRekey.recoverInterruptedRekey(files: walletFiles, password: cWalletPassword, legacyPassword: cLegacyWalletPassword, networkType: networkType, walletManager: walletManagerPointer)
             }
 
             // The address the file must open to. When the caller keeps none
