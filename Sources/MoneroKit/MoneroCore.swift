@@ -1322,6 +1322,9 @@ class MoneroCore {
             let left = Int(MONERO_PendingTransaction_txCount(txPtr))
             if total > 1, left < total {
                 NSLog("[MoneroCore] send: \(total - left) of \(total) transactions went out before the commit failed")
+                // The tx keys of the part that went out exist only in
+                // wallet2's memory until a store: store before the throw.
+                storeWallet(walletPointer: walletPtr)
                 throw MoneroCoreError.transactionCommitFailed("\(total - left) of \(total) transactions went out, then the send stopped")
             }
             throw MoneroCoreError.transactionCommitFailed(error)

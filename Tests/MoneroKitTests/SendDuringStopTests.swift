@@ -152,6 +152,80 @@ final class SendDuringStopTests: XCTestCase {
         }
     }
 
+    // MARK: - A send of several transactions that stops part way
+
+    /// The node takes the first transaction of a send of several and never
+    /// gets the next one. The tx key of the transaction that went out lives
+    /// only in wallet2's memory until a store. The commit stores the wallet
+    /// before it reports the failure, so the wallet files on disk at that
+    /// moment (what a process kill right after leaves) hold that tx key.
+    func testAPartialCommitStoresTheTxKeyOfThePartThatWentOut() throws {
+        let regtest = try Regtest.require()
+        let proxy = try HoldProxy(upstreamPort: Regtest.walletNodePort)
+        self.proxy = proxy
+
+        let seed = try Self.randomLegacySeed()
+        let walletId = "partial-commit-\(UUID().uuidString)"
+        let password = String(repeating: "5d", count: 32)
+        walletIds.append(walletId)
+        let restoreHeight = try regtest.height()
+        let kit = try makeKit(seed: seed, walletId: walletId, password: password,
+                              port: proxy.port, restoreHeight: restoreHeight)
+        kits.append(kit)
+        kit.start()
+        let address = try waitFor("primary address", timeout: 60) { kit.primaryAddress.isEmpty ? nil : kit.primaryAddress }
+
+        // More outputs than one transaction can spend, so a send of all
+        // funds needs several transactions.
+        let each: UInt64 = 10_000_000_000
+        let transfers = 20, outputsPerTransfer = 15
+        for _ in 0..<transfers {
+            try regtest.transfer(to: address, amount: each, outputs: outputsPerTransfer)
+        }
+        try regtest.mine(blocks: 11)
+        let funded = Int64(transfers * outputsPerTransfer) * Int64(each)
+        _ = try waitFor("synced with unlocked funds", timeout: 300) {
+            kit.walletState == .synced && kit.balanceInfo.unlocked >= funded ? true : nil
+        }
+
+        let prepared = try kit.prepareSend(to: regtest.faucetAddress, amount: .all, memo: nil)
+        let total = prepared.txids.count
+        XCTAssertGreaterThan(total, 1, "the send must need several transactions")
+
+        proxy.mode = .passThenDrop(passes: 1)
+        var failure: Error?
+        do { try kit.commit(prepared) } catch { failure = error }
+
+        // The wallet files as they are on disk when the commit returns.
+        let folder = try FileHandler.directoryURL(for: "MoneroKit/\(walletId)")
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("partial-commit-copy-\(UUID().uuidString)")
+        try FileManager.default.copyItem(at: folder, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+
+        let message = try XCTUnwrap(commitFailure(failure), "expected a failed commit, got \(String(describing: failure))")
+        XCTAssertTrue(message.contains("1 of \(total) transactions went out"), message)
+        let sent = try prepared.txids.filter { try regtest.poolContains($0) }
+        XCTAssertEqual(sent.count, 1, "one transaction reached the node, proxy log: \(proxy.events.joined(separator: " | "))")
+        let sentTxid = try XCTUnwrap(sent.first)
+
+        // One wallet2 object at a time: stop the kit, then read the copy.
+        let stopped = expectation(description: "stop before the copy opens")
+        Task {
+            await kit.stopAsync()
+            stopped.fulfill()
+        }
+        wait(for: [stopped], timeout: 240)
+        kits = []
+
+        let manager = MONERO_WalletManagerFactory_getWalletManager()
+        let copiedWallet = copy.appendingPathComponent("network_0/monero_core/wallet").path
+        let wallet = try XCTUnwrap(MONERO_WalletManager_openWallet(manager, copiedWallet, password, 0))
+        defer { _ = MONERO_WalletManager_closeWallet(manager, wallet, false) }
+        XCTAssertEqual(MONERO_Wallet_status(wallet), 0, "the copy of the wallet files did not open: \(stringFromCString(MONERO_Wallet_errorString(wallet)) ?? "")")
+        let txKey = stringFromCString(MONERO_Wallet_getTxKey(wallet, sentTxid)) ?? ""
+        XCTAssertFalse(txKey.isEmpty, "the wallet on disk holds no tx key of the transaction that went out")
+    }
+
     // MARK: - Run
 
     private struct Run {
@@ -328,8 +402,11 @@ private struct Regtest {
         return try XCTUnwrap((info["height"] as? NSNumber)?.uint64Value)
     }
 
-    func transfer(to address: String, amount: UInt64) throws {
-        _ = try Self.rpc(faucet, "transfer", ["destinations": [["address": address, "amount": amount]], "priority": 0])
+    /// One transaction that pays `amount` to `address` in each of `outputs`
+    /// outputs.
+    func transfer(to address: String, amount: UInt64, outputs: Int = 1) throws {
+        let destinations = Array(repeating: ["address": address, "amount": amount] as [String: Any], count: outputs)
+        _ = try Self.rpc(faucet, "transfer", ["destinations": destinations, "priority": 0])
     }
 
     func mine(blocks: Int) throws {
@@ -377,6 +454,8 @@ private struct Regtest {
 /// - late: forwarded (the node takes it), the answer held, then returned.
 /// - lost: forwarded (the node takes it), then the connection closes with
 ///   no answer.
+/// - passThenDrop: the first `passes` send requests since the proxy started
+///   pass; each later one is dropped at once (the node never gets it).
 /// A TLS hello (wallet2's SSL autodetect) is refused by closing, as a plain
 /// node does, so wallet2 goes on in plain HTTP.
 private final class HoldProxy: @unchecked Sendable {
@@ -385,6 +464,7 @@ private final class HoldProxy: @unchecked Sendable {
         case drop(seconds: TimeInterval)
         case late(seconds: TimeInterval)
         case lost
+        case passThenDrop(passes: Int)
 
         var description: String {
             switch self {
@@ -392,6 +472,7 @@ private final class HoldProxy: @unchecked Sendable {
             case .drop(let s): return "drop \(Int(s))"
             case .late(let s): return "late \(Int(s))"
             case .lost: return "lost"
+            case .passThenDrop(let n): return "pass \(n), then drop"
             }
         }
     }
@@ -513,9 +594,15 @@ private final class HoldProxy: @unchecked Sendable {
             guard let (head, body) = readMessage(client, buffer: &buffer) else { return }
             let path = String(decoding: head.prefix(200), as: UTF8.self).split(separator: " ").dropFirst().first.map(String.init) ?? ""
             let isSend = path.contains("sendrawtransaction") || path.contains("send_raw_transaction")
-            let mode: Mode = isSend ? self.mode : .pass
+            var mode: Mode = isSend ? self.mode : .pass
             if isSend {
-                lock.withLock { sendCount += 1 }
+                let count: Int = lock.withLock {
+                    sendCount += 1
+                    return sendCount
+                }
+                if case .passThenDrop(let passes) = mode {
+                    mode = count <= passes ? .pass : .drop(seconds: 0)
+                }
                 note("send in (\(mode))")
             }
             if case .drop(let seconds) = mode {
