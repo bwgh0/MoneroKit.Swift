@@ -1,4 +1,5 @@
 import GRDB
+import HsToolKit
 import XCTest
 @testable import MoneroKit
 
@@ -233,5 +234,39 @@ final class GrdbStorageTests: XCTestCase {
         XCTAssertEqual(cleared.subaddressAccount, 0)
         XCTAssertEqual(cleared.subaddressIndices, [])
         XCTAssertEqual(cleared.destinations, [])
+    }
+}
+
+/// R-IC8: the heights row of an earlier run is not an answer from the node.
+/// The Trezor heal deletes a FULL file only after the node answered in this
+/// run, so `nodeAnswered` must stay false while `blockHeights` still gives
+/// the stored row.
+final class NodeAnsweredTests: XCTestCase {
+
+    func testAStoredHeightsRowIsNotAnAnswerFromTheNode() throws {
+        let walletId = "node-answered-test-\(UUID().uuidString)"
+        defer { try? FileHandler.remove(for: "MoneroKit/\(walletId)") }
+
+        // An earlier run reached the node and stored its heights.
+        let base = try FileHandler.directoryURL(for: "MoneroKit/\(walletId)/network_\(NetworkType.mainnet.rawValue)")
+        do {
+            let earlier = GrdbStorage(databaseFilePath: base.appendingPathComponent("storage").path)
+            earlier.update(blockHeights: BlockHeights(daemonHeight: 3_669_455, walletHeight: 3_646_773))
+        }
+
+        // This run: the kit opens, and no node has answered yet.
+        let kit = try Kit(
+            wallet: .watch(address: "", viewKey: ""),
+            account: 0,
+            walletId: walletId,
+            walletPassword: String(repeating: "0", count: Kit.minimumWalletPasswordLength),
+            node: Node(url: URL(string: "http://localhost:1")!, isTrusted: false),
+            reachabilityManager: ReachabilityManager(),
+            logger: nil
+        )
+
+        let heights = try XCTUnwrap(kit.blockHeights, "the stored row still fills the heights")
+        XCTAssertEqual(heights.daemonHeight, 3_669_455)
+        XCTAssertFalse(kit.nodeAnswered, "a stored row is not an answer from the node in this run")
     }
 }

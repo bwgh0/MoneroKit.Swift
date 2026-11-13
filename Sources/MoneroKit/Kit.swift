@@ -178,6 +178,13 @@ public class Kit {
         return nil
     }
 
+    /// True once the node gave this run a wallet and a daemon height. The
+    /// stored row that `blockHeights` falls back to never counts: it is an
+    /// answer from an earlier run.
+    public var nodeAnswered: Bool {
+        moneroCore.blockHeights != nil
+    }
+
     public var walletState: WalletState {
         moneroCore.state
     }
