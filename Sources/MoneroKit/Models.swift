@@ -32,33 +32,6 @@ public enum TransactionFilterType {
     }
 }
 
-/// A confirmed incoming payment that the view wallet of a device (Trezor)
-/// wallet holds: see `Kit.deviceWalletMisses`.
-public struct ViewWalletPayment: Equatable {
-    public let hash: String
-    /// The height of its block.
-    public let height: UInt64
-    /// The highest address (minor index) of this wallet that it paid.
-    public let addressIndex: Int
-
-    public init(hash: String, height: UInt64, addressIndex: Int) {
-        self.hash = hash
-        self.height = height
-        self.addressIndex = addressIndex
-    }
-
-    /// The confirmed incoming payments in `transactions`. A pending or
-    /// failed transaction, and one with no block or no address index, is
-    /// no payment yet.
-    static func payments(in transactions: [TransactionInfo]) -> [ViewWalletPayment] {
-        transactions.compactMap { transaction in
-            guard transaction.type == .incoming, !transaction.isPending, !transaction.isFailed,
-                  transaction.blockHeight > 0, let index = transaction.subaddressIndices.max() else { return nil }
-            return ViewWalletPayment(hash: transaction.hash, height: transaction.blockHeight, addressIndex: index)
-        }
-    }
-}
-
 public struct TransactionInfo {
     public let uid: String
     public let hash: String

@@ -73,14 +73,6 @@ class MoneroCore {
         NSLog("[MoneroCore] stop: wallet offline after %.0fms (no new node connection)", Date().timeIntervalSince(t0) * 1000)
     }
     private var restoreHeight: UInt64 = 0
-    /// The caller found that this device (Trezor) wallet file scanned past
-    /// a payment: see `resetOldDeviceFileScan`.
-    private let rescanOldDeviceFile: Bool
-    /// The wallet whose scan reset waits on the node, for `stopRequested()`.
-    private var scanResetPointer: UnsafeMutableRawPointer?
-    /// True from `stopRequested()` to `startRequested()`.
-    private var stopAsked = false
-    private let scanResetLock = NSLock()
     var account: UInt32
     var node: Node
 
@@ -149,9 +141,8 @@ class MoneroCore {
         return walletPointer
     }
 
-    init(wallet: MoneroWallet, account: UInt32, walletPath: String, walletPassword: String, legacyWalletPassword: String? = nil, expectedPrimaryAddress: String? = nil, node: Node, restoreHeight: UInt64, rescanOldDeviceFile: Bool = false, networkType: NetworkType, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32?) {
+    init(wallet: MoneroWallet, account: UInt32, walletPath: String, walletPassword: String, legacyWalletPassword: String? = nil, expectedPrimaryAddress: String? = nil, node: Node, restoreHeight: UInt64, networkType: NetworkType, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32?) {
         self.wallet = wallet
-        self.rescanOldDeviceFile = rescanOldDeviceFile
         self.account = account
         self.expectedPrimaryAddress = expectedPrimaryAddress.flatMap { $0.isEmpty ? nil : $0 }
         if case let .watch(address, _) = wallet, !address.isEmpty {
@@ -382,11 +373,6 @@ class MoneroCore {
         // call computes keys from them.
         if walletOpenedCleanly, let lookahead = Self.subaddressLookaheadAfterOpen(for: wallet) {
             MONERO_Wallet_setSubaddressLookahead(walletPtr, lookahead.major, lookahead.minor)
-        }
-        // A device file made now scans every block with the larger table:
-        // it never needs the rescan of `resetOldDeviceFileScan`.
-        if walletOpenedCleanly, madeFromCredentials, case .trezor = wallet {
-            Self.setDeviceScanMark(.done, walletPtr)
         }
 
         // Set wallet pointer immediately after recovery — address derivation
@@ -647,136 +633,6 @@ class MoneroCore {
         return nil
     }
 
-    /// The second number of wallet2's own lookahead of a device wallet
-    /// (5 x 20). A file made with it always knew the addresses 0...19, so
-    /// it can only have missed a payment to address 20 or above.
-    static let oldDeviceSubaddressLookaheadMinor = 20
-
-    /// wallet2 cache attribute of a device wallet file. `done`: every block
-    /// that the file scanned, it scanned with the 5 x 200 table. `reset`:
-    /// the same, after the one rescan, and the key images of the device are
-    /// owed again. No value: a file from before the 5 x 200 lookahead that
-    /// was not scanned again. The attribute is part of the cache file, so
-    /// it reaches the disk in the same write as the scan state it describes.
-    static let deviceScanMarkKey = "one.monero.deviceLookahead"
-
-    enum DeviceScanMark: String {
-        case reset
-        case done
-    }
-
-    static func deviceScanMark(_ walletPtr: UnsafeMutableRawPointer) -> DeviceScanMark? {
-        DeviceScanMark(rawValue: stringFromCString(MONERO_Wallet_getCacheAttribute(walletPtr, deviceScanMarkKey)) ?? "")
-    }
-
-    @discardableResult
-    static func setDeviceScanMark(_ mark: DeviceScanMark, _ walletPtr: UnsafeMutableRawPointer) -> Bool {
-        MONERO_Wallet_setCacheAttribute(walletPtr, deviceScanMarkKey, mark.rawValue)
-    }
-
-    /// True when the view wallet holds a confirmed payment that a device
-    /// wallet file with wallet2's old lookahead scanned past: its address
-    /// is 20 or above, its block is one that the file scanned (from
-    /// `refreshHeight` up to below `scannedHeight`), and the file's history
-    /// (`held`: every transaction hash that wallet2 lists) does not have it.
-    static func deviceFileMisses(_ payments: [ViewWalletPayment], held: Set<String>, refreshHeight: UInt64, scannedHeight: UInt64) -> Bool {
-        payments.contains { payment in
-            payment.addressIndex >= oldDeviceSubaddressLookaheadMinor
-                && payment.height > 0 && payment.height >= refreshHeight && payment.height < scannedHeight
-                && !held.contains(payment.hash)
-        }
-    }
-
-    /// True when the open device (Trezor) wallet file needs the one rescan:
-    /// it has no scan mark, and it lacks one of `payments` (see
-    /// `deviceFileMisses`). False for every other wallet. Call it when the
-    /// wallet is synced.
-    func deviceWalletMisses(_ payments: [ViewWalletPayment]) -> Bool {
-        guard walletOpenedCleanly, case .trezor = wallet, let walletPtr = walletPointer, !payments.isEmpty,
-              Self.deviceScanMark(walletPtr) == nil else { return false }
-        // The height first: a block scanned after this read only adds to
-        // the history that is read next.
-        let scannedHeight = MONERO_Wallet_blockChainHeight(walletPtr)
-        var held = Set<String>()
-        // On the refresh queue: `fetchTransactions` rebuilds the same
-        // wallet2 history list there, and a rebuild frees its entries.
-        refreshQueue.sync {
-            let history = MONERO_Wallet_history(walletPtr)
-            MONERO_TransactionHistory_refresh(history)
-            for i in 0 ..< MONERO_TransactionHistory_count(history) {
-                let info = MONERO_TransactionHistory_transaction(history, i)
-                if let hash = stringFromCString(MONERO_TransactionInfo_hash(info)) { held.insert(hash) }
-            }
-        }
-        return Self.deviceFileMisses(payments, held: held,
-                                     refreshHeight: MONERO_Wallet_getRefreshFromBlockHeight(walletPtr), scannedHeight: scannedHeight)
-    }
-
-    /// True when the open device wallet was scanned again and no key image
-    /// sync worked since: wallet2 dropped the key images with the scan
-    /// state, so the balance counts spent outputs until the device gives
-    /// them again.
-    var deviceKeyImagesOwed: Bool {
-        guard case .trezor = wallet, let walletPtr = walletPointer else { return false }
-        return Self.deviceScanMark(walletPtr) == .reset
-    }
-
-    /// True when the file scanned at least one block from its refresh height on.
-    static func deviceFileScannedBlocks(scannedHeight: UInt64, refreshHeight: UInt64) -> Bool {
-        scannedHeight > 1 && scannedHeight > refreshHeight
-    }
-
-    /// The one rescan of a device (Trezor) wallet file from before the
-    /// 5 x 200 lookahead. Such a file scanned past a payment to an address
-    /// 20 or more places ahead, and wallet2 never looks at a scanned block
-    /// again. The caller asks for it (`rescanOldDeviceFile`) after
-    /// `deviceWalletMisses` said yes.
-    ///
-    /// wallet2's soft rescan forgets the scanned blocks, the outputs and
-    /// the key images. It keeps the tx keys of past sends, the labels, the
-    /// notes and the address table. With refresh off, `rescanBlockchain`
-    /// runs in this call and no other refresh can take its rescan flag;
-    /// its block loop does not run (monero_c's wallet2 pulls no blocks
-    /// while refresh is off), so it only pulls block hashes up to the
-    /// refresh height. The refresh thread then scans from there, with the
-    /// progress that every first sync shows.
-    ///
-    /// wallet2 skips the whole call, with no error, when the node is not
-    /// reachable. So the proof of the reset is the scanned height: only a
-    /// reset makes it lower. The mark is set after that proof and stored
-    /// in the same cache write as the reset state. Until that write a kill
-    /// leaves the old file, and the next session asks again.
-    private func resetOldDeviceFileScan(_ walletPtr: UnsafeMutableRawPointer) {
-        guard rescanOldDeviceFile, walletOpenedCleanly, case .trezor = wallet,
-              Self.deviceScanMark(walletPtr) == nil else { return }
-        let before = MONERO_Wallet_blockChainHeight(walletPtr)
-        let refreshHeight = MONERO_Wallet_getRefreshFromBlockHeight(walletPtr)
-        guard Self.deviceFileScannedBlocks(scannedHeight: before, refreshHeight: refreshHeight) else {
-            // No scanned block: nothing to scan again.
-            Self.setDeviceScanMark(.done, walletPtr)
-            return
-        }
-        let mayStart: Bool = scanResetLock.withLock {
-            guard !stopAsked else { return false }
-            scanResetPointer = walletPtr
-            return true
-        }
-        guard mayStart else { return }
-        MONERO_Wallet_pauseRefresh(walletPtr)
-        _ = MONERO_Wallet_rescanBlockchain(walletPtr)
-        scanResetLock.withLock { scanResetPointer = nil }
-        let after = MONERO_Wallet_blockChainHeight(walletPtr)
-        guard after < before else {
-            NSLog("[MoneroCore] Device wallet scan not reset (the node gave no answer); the next session asks again")
-            logger?.info("Device wallet scan not reset: the node gave no answer")
-            return
-        }
-        Self.setDeviceScanMark(.reset, walletPtr)
-        let stored = MONERO_Wallet_store(walletPtr, cWalletPath)
-        NSLog("[MoneroCore] Device wallet scan reset for the larger address table: height %llu -> %llu (stored=\(stored))", before, after)
-        logger?.info("Device wallet scan reset for the larger address table: height \(before) -> \(after), stored=\(stored)")
-    }
-
     /// Connect wallet to daemon. Requires wallet to be opened first via openWallet().
     /// This is the slow part — network connection to the remote node.
     private func connectDaemon() {
@@ -829,8 +685,6 @@ class MoneroCore {
         }
 
         MONERO_Wallet_setTrustedDaemon(walletPtr, node.isTrusted)
-
-        resetOldDeviceFileScan(walletPtr)
     }
 
     /// The refresh height to set after `MONERO_Wallet_init`, or nil when
@@ -1192,22 +1046,11 @@ class MoneroCore {
     /// queues behind a send's commit; returns at once. See `CommitGate`.
     func stopRequested() {
         commitGate.close()
-        // A scan reset in flight waits on the node, and the stop queues
-        // behind it: wake it as `stop()` wakes a refresh. The abort is
-        // sticky, and this path always ends in closeWallet. The lock keeps
-        // the wallet open for this call: the reset gives the pointer back
-        // under the same lock before anything can close the wallet.
-        scanResetLock.withLock {
-            stopAsked = true
-            guard let scanResetPointer else { return }
-            MONERO_Wallet_abortDaemonRequests(scanResetPointer)
-        }
     }
 
     /// A new start: sends go through again.
     func startRequested() {
         commitGate.reopen()
-        scanResetLock.withLock { stopAsked = false }
     }
 
     func refresh(isSyncChunk: Bool = false) {
@@ -1341,11 +1184,6 @@ class MoneroCore {
         let status = MONERO_Wallet_status(walletPtr)
         if status != 0 {
             return false
-        }
-        // The device gave its key images again after the one rescan. The
-        // next store writes the mark.
-        if Self.deviceScanMark(walletPtr) == .reset {
-            Self.setDeviceScanMark(.done, walletPtr)
         }
         return true
     }

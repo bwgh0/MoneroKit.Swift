@@ -63,11 +63,7 @@ public class Kit {
     ///     to another address is moved aside the same way (a hardware wallet
     ///     fails to open instead). Until the wallet opens, the address getters
     ///     return this address, never a stored row. Nil when not known yet.
-    ///   - rescanOldDeviceFile: True after `deviceWalletMisses` said yes for
-    ///     this device (Trezor) wallet: wallet2 scans the file again from
-    ///     its first block, once. The file and its tx keys stay. It does
-    ///     nothing for another wallet, and nothing after the one rescan.
-    public init(wallet: MoneroWallet, account: UInt32, restoreHeight: UInt64 = 0, walletId: String, walletPassword: String, allowLegacyPassword: Bool = true, expectedPrimaryAddress: String? = nil, node: Node, networkType: NetworkType = .mainnet, rescanOldDeviceFile: Bool = false, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32? = nil) throws {
+    public init(wallet: MoneroWallet, account: UInt32, restoreHeight: UInt64 = 0, walletId: String, walletPassword: String, allowLegacyPassword: Bool = true, expectedPrimaryAddress: String? = nil, node: Node, networkType: NetworkType = .mainnet, reachabilityManager: ReachabilityManager, logger: Logger?, moneroCoreLogLevel: Int32? = nil) throws {
         // Fail closed: never encrypt the spend key with a short or derived value.
         guard walletPassword.utf8.count >= Self.minimumWalletPasswordLength, walletPassword != walletId else {
             throw MoneroKitError.weakWalletPassword
@@ -111,7 +107,6 @@ public class Kit {
             expectedPrimaryAddress: expectedPrimaryAddress,
             node: node,
             restoreHeight: restoreHeight,
-            rescanOldDeviceFile: rescanOldDeviceFile,
             networkType: networkType,
             reachabilityManager: reachabilityManager,
             logger: logger,
@@ -713,37 +708,6 @@ public class Kit {
                 continuation.resume(returning: self?.moneroCore.coldKeyImageSync() ?? false)
             }
         }
-    }
-
-    /// True when this device (Trezor) wallet's file scanned past one of
-    /// `payments`, which its view wallet holds, and was not scanned again
-    /// yet. Call it when the wallet is synced. On true: stop this kit and
-    /// open the wallet again with `rescanOldDeviceFile: true`. It is false
-    /// for every other wallet, and after the one rescan of a file.
-    public func deviceWalletMisses(_ payments: [ViewWalletPayment]) async -> Bool {
-        await withCheckedContinuation { continuation in
-            lifecycleQueue.async { [weak self] in
-                continuation.resume(returning: self?.moneroCore.deviceWalletMisses(payments) ?? false)
-            }
-        }
-    }
-
-    /// True when this device wallet was scanned again and no key image
-    /// sync worked since. Never skip `coldKeyImageSync` then: until it
-    /// runs, the balance counts spent outputs.
-    public func deviceKeyImagesOwed() async -> Bool {
-        await withCheckedContinuation { continuation in
-            lifecycleQueue.async { [weak self] in
-                continuation.resume(returning: self?.moneroCore.deviceKeyImagesOwed ?? false)
-            }
-        }
-    }
-
-    /// Every confirmed incoming payment in this wallet's stored history.
-    /// Read it from the view wallet of a device (Trezor) wallet, then give
-    /// it to `deviceWalletMisses` of the device wallet.
-    public func viewWalletPayments() -> [ViewWalletPayment] {
-        ViewWalletPayment.payments(in: transactions(fromHash: nil, descending: true, type: nil, limit: nil))
     }
 
     /// Latest wallet2 status code and error message. Useful for
