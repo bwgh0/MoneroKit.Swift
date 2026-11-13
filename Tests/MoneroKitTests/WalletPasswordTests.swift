@@ -840,6 +840,35 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertEqual(try? Data(contentsOf: old.appendingPathComponent("wallet")), cacheBefore, "the old cache was not kept as it was")
     }
 
+    /// R-D1 (iOS twin): a power cut during a re-key left the live keys file
+    /// at 0 bytes next to the backup. The password checks of the empty file
+    /// throw inside wallet2; the C layer answers -1 and the file reads, so
+    /// it does not open, and the backup goes back. The open then re-keys
+    /// the backup's files: the same address, no re-make from the
+    /// credentials, no folder moved aside, no backup left.
+    func testAnEmptyKeysFileNextToARekeyBackupGetsTheBackupBack() throws {
+        let path = try walletPath("empty-keys-backup")
+        let address = try makeLegacyWallet(bip39(""), path: path, legacy: legacyId)
+        let before = try fileBytes(path)
+        XCTAssertTrue(WalletFileRekey.makeBackup(WalletFileRekey.Files(walletPath: path)))
+        XCTAssertTrue(FileManager.default.createFile(atPath: path + ".keys", contents: Data()))
+
+        let manager = try XCTUnwrap(MONERO_WalletManagerFactory_getWalletManager())
+        XCTAssertEqual(WalletFileRekey.checkPassword(secret, keysPath: path + ".keys", walletManager: manager), .doesNotOpen)
+        XCTAssertEqual(WalletFileRekey.checkPassword(legacyId, keysPath: path + ".keys", walletManager: manager), .doesNotOpen)
+        WalletFileRekey.recoverInterruptedRekey(files: .init(walletPath: path), password: secret, legacyPassword: legacyId, networkType: .mainnet, walletManager: manager)
+        XCTAssertEqual(try fileBytes(path), before, "the backup did not go back")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+
+        // The same with the whole open: the backup wins over the re-make.
+        XCTAssertTrue(WalletFileRekey.makeBackup(WalletFileRekey.Files(walletPath: path)))
+        XCTAssertTrue(FileManager.default.createFile(atPath: path + ".keys", contents: Data()))
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret, legacy: legacyId), address)
+        XCTAssertTrue(fullyOpens(path, secret))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
+        XCTAssertEqual(movedAside(path), [], "the open made the wallet again instead of putting the backup back")
+    }
+
     // MARK: - Files another app put in the container
 
     /// After the migration the legacy password is refused: a file that
