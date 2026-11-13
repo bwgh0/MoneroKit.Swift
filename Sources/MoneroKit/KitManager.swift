@@ -50,6 +50,23 @@ class KitManager {
         }
     }
 
+    /// The slot for a kit that opens with no wait (`prepareOnly`). It takes
+    /// a free slot. Beside a running kit it gets no slot and leaves no
+    /// mark. Before, it became the waiting kit and stayed it after its
+    /// stop: each later `_restart()` of the running kit then stopped that
+    /// kit and never started it again. It also took the turn of a kit that
+    /// did wait.
+    @discardableResult
+    func takeIfFree(kitId: String) -> Bool {
+        queue.sync {
+            if let runningKitId, runningKitId != kitId {
+                return false
+            }
+            take(kitId)
+            return true
+        }
+    }
+
     /// The kit runs now, so it no longer waits. A kit that waited and then
     /// ran stayed the waiting kit before: every later `_restart()` of it
     /// (a refresh while not synced, `restart()`) stopped it and never

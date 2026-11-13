@@ -474,7 +474,7 @@ public class Kit {
                     return
                 }
                 started = true
-                _ = KitManager.shared.checkAndGetInitialState(kitId: kitId)
+                KitManager.shared.takeIfFree(kitId: kitId)
                 moneroCore.prepare()
                 noteWalletFileKeyed()
                 rememberWalletAddresses(moneroCore.walletSubaddresses().map { ($0.index, $0.address) }, replacing: true)

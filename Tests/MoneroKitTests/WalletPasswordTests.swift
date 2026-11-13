@@ -441,6 +441,29 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertEqual(try Kit.rekeyWalletFile(walletId: otherId, walletPassword: secret), .rekeyed(primaryAddress: address))
     }
 
+    /// `prepareOnly()` opens with no wait for the slot (the address check
+    /// of a phrase). Beside a running kit it must not become the waiting
+    /// kit: it stayed one after its stop, and each later `_restart()` of
+    /// the running kit then stopped that kit and never started it again.
+    func testAKitOpenedWithNoWaitBesideARunningKitLeavesNoWaitingKit() async throws {
+        let id = newWalletId()
+        let running = UUID().uuidString
+        defer {
+            try? FileHandler.remove(for: "MoneroKit/\(id)")
+            KitManager.shared.removeWaiting(kitId: running)
+            KitManager.shared.removeRunning(kitId: running)
+        }
+        XCTAssertEqual(KitManager.shared.checkAndGetInitialState(kitId: running), .running, "no kit ran before this test")
+
+        let kit = try makeKit(bip39(""), id: id)
+        await kit.prepareOnly()
+        XCTAssertEqual(kit.runtimePrimaryAddress.count, 95, "the wallet opened")
+        await kit.stopAsync()
+
+        XCTAssertFalse(KitManager.shared.waitingKitExists(), "a restart of the running kit starts it again")
+        XCTAssertTrue(KitManager.shared.isRunning(kitId: running))
+    }
+
     // MARK: - Crash during a re-key
 
     /// The backup is on disk and nothing else happened yet.
