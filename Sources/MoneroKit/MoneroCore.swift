@@ -35,6 +35,11 @@ class MoneroCore {
     /// empty in-memory state over a previously good cache file — that file
     /// is the only holder of per-transaction keys.
     private var walletOpenedCleanly = false
+    /// wallet2's error text when a hardware wallet's open ended in an error
+    /// state and the object was kept (see `openWallet`). Nil when the wallet
+    /// opened cleanly, and for every other wallet source. The text of the
+    /// open stays here: wallet2's own status changes with each later call.
+    private(set) var deviceOpenError: String?
     private var cWalletPath: UnsafeMutablePointer<CChar>?
     /// The `.keys` file password: a random per-wallet secret the caller
     /// keeps outside the wallet files (the app keeps it in the Keychain).
@@ -201,6 +206,7 @@ class MoneroCore {
         }
 
         guard let walletManagerPointer, let cWalletPath else { return }
+        deviceOpenError = nil
 
         let walletExists = MONERO_WalletManager_walletExists(walletManagerPointer, cWalletPath)
         var recoveredWalletPtr: UnsafeMutableRawPointer?
@@ -324,6 +330,7 @@ class MoneroCore {
                 MONERO_WalletManager_closeWallet(walletManagerPointer, walletPtr, false)
                 throw MoneroCoreError.walletStatusError(msg)
             }
+            deviceOpenError = msg
         } else if case .trezor = wallet {} else {
             // Belt and suspenders: even with status 0, refuse to run a
             // software wallet whose keys read as zero — its receive address

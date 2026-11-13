@@ -38,6 +38,7 @@ public class Kit {
     private var walletAddresses: [Int: String] = [:]
     private var walletFileKeyed = false
     private var credentialsAddress: String?
+    private var deviceOpenErrorText: String?
 
     /// Shortest `walletPassword` the kit accepts: 32 bytes of randomness as
     /// hex is 64 characters; 32 leaves room for other encodings of at least
@@ -218,6 +219,15 @@ public class Kit {
         walletAddress(index: 0) ?? ""
     }
 
+    /// wallet2's error text when a hardware wallet did not open cleanly in
+    /// this session (for example "Device wallet does not match wallet
+    /// address": the connected device holds other keys than the file).
+    /// Empty when the wallet opened cleanly and before it opens. It is set
+    /// before `openedPrimaryAddress`.
+    public var deviceOpenError: String {
+        walletAddressLock.withLock { deviceOpenErrorText } ?? ""
+    }
+
     /// True once the wallet opened and its files open with `walletPassword`
     /// only: they were made with it, or re-keyed to it in this session.
     /// False before the wallet opens, and while a re-key has not happened.
@@ -240,9 +250,11 @@ public class Kit {
         let open = moneroCore.getWalletPointer() != nil
         let keyed = open && moneroCore.walletFileUsesPassword
         let fromCredentials = open ? moneroCore.credentialsPrimaryAddress : nil
+        let openError = open ? moneroCore.deviceOpenError : nil
         walletAddressLock.withLock {
             walletFileKeyed = keyed
             credentialsAddress = fromCredentials
+            deviceOpenErrorText = openError
         }
     }
 
