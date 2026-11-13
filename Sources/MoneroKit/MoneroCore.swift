@@ -348,6 +348,14 @@ class MoneroCore {
 
         walletOpenedCleanly = walletStatus == 0
 
+        // wallet2 writes a new wallet's keys file and cache with no sync. A
+        // power cut in the next seconds can leave a keys file of 0 bytes, so
+        // put the new files and their folder on the disk now. A failed sync
+        // stops nothing: the files are written.
+        if madeFromCredentials, walletOpenedCleanly, !WalletFileRekey.syncLiveFiles(walletFiles) {
+            NSLog("[MoneroCore] The new wallet files could not be synced to disk")
+        }
+
         var usesPassword = !openedWithLegacyPassword
         if openedWithLegacyPassword, walletOpenedCleanly, migrate {
             switch migrateToWalletPassword(walletPtr: walletPtr) {

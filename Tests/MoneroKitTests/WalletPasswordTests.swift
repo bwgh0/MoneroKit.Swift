@@ -765,6 +765,81 @@ final class WalletPasswordTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath(path)))
     }
 
+    // MARK: - A new wallet reaches the disk (PL1)
+
+    /// wallet2 writes a new wallet's files with no sync. A power cut soon
+    /// after a create or a restore can leave a keys file of 0 bytes. The
+    /// open syncs the new keys file, the cache when there is one, and the
+    /// folder, each one after wallet2 wrote it. An open of files that are
+    /// there makes nothing and syncs nothing.
+    func testANewWalletIsSyncedToDisk() throws {
+        let path = try walletPath("sync-new")
+        let realSync = WalletFileRekey.syncToDisk
+        defer { WalletFileRekey.syncToDisk = realSync }
+        var synced: [String] = []
+        var wereWritten = true
+        WalletFileRekey.syncToDisk = { url in
+            if url.lastPathComponent == "wallet.keys",
+               ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0) == 0 {
+                wereWritten = false
+            }
+            synced.append(url.lastPathComponent)
+            return realSync(url)
+        }
+
+        let address = try XCTUnwrap(openAndClose(bip39(""), path: path, password: secret))
+        let cacheMade = FileManager.default.fileExists(atPath: path)
+        XCTAssertEqual(synced, ["wallet.keys"] + (cacheMade ? ["wallet"] : []) + ["monero_core"],
+                       "the keys file, the cache, then the folder")
+        XCTAssertTrue(wereWritten, "the keys file was synced before wallet2 wrote it")
+
+        synced = []
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret), address)
+        XCTAssertEqual(synced, [], "an open of files that are there synced them")
+    }
+
+    /// A sync that fails does not stop the new wallet: it opens, and its
+    /// files are whole.
+    func testANewWalletOpensWhenTheSyncFails() throws {
+        let path = try walletPath("sync-new-fails")
+        let realSync = WalletFileRekey.syncToDisk
+        defer { WalletFileRekey.syncToDisk = realSync }
+        WalletFileRekey.syncToDisk = { _ in false }
+        let address = try XCTUnwrap(openAndClose(bip39(""), path: path, password: secret))
+        WalletFileRekey.syncToDisk = realSync
+        XCTAssertTrue(fullyOpens(path, secret))
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret), address)
+    }
+
+    /// PL1: a power cut left the keys file at 0 bytes. No password opens
+    /// it, so the open moves the folder aside (the old cache stays as it
+    /// was) and makes the wallet again from the credentials, to the same
+    /// address, and syncs the new files.
+    func testAnEmptyKeysFileIsMadeAgainFromTheCredentials() throws {
+        let path = try walletPath("empty-keys")
+        let address = try XCTUnwrap(openAndClose(bip39(""), path: path, password: secret))
+        let cacheBefore = try? Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertTrue(FileManager.default.createFile(atPath: path + ".keys", contents: Data()))
+
+        let realSync = WalletFileRekey.syncToDisk
+        defer { WalletFileRekey.syncToDisk = realSync }
+        var synced: [String] = []
+        WalletFileRekey.syncToDisk = { url in
+            synced.append(url.lastPathComponent)
+            return realSync(url)
+        }
+        XCTAssertEqual(openAndClose(bip39(""), path: path, password: secret), address)
+        XCTAssertTrue(fullyOpens(path, secret))
+        XCTAssertEqual(synced.first, "wallet.keys")
+        XCTAssertEqual(synced.last, "monero_core")
+
+        let aside = movedAside(path)
+        XCTAssertEqual(aside.count, 1)
+        let old = URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(aside[0])
+        XCTAssertEqual(try Data(contentsOf: old.appendingPathComponent("wallet.keys")), Data(), "the empty keys file was not kept")
+        XCTAssertEqual(try? Data(contentsOf: old.appendingPathComponent("wallet")), cacheBefore, "the old cache was not kept as it was")
+    }
+
     // MARK: - Files another app put in the container
 
     /// After the migration the legacy password is refused: a file that
