@@ -204,6 +204,8 @@ final class SendDuringStopTests: XCTestCase {
 
         let message = try XCTUnwrap(commitFailure(failure), "expected a failed commit, got \(String(describing: failure))")
         XCTAssertTrue(message.contains("1 of \(total) transactions went out"), message)
+        XCTAssertFalse(MoneroCoreError.transactionCommitFailed(message).partialCommitWasRefused,
+                       "a dropped connection is no refusal: the rest may have gone out")
         let sent = try prepared.txids.filter { try regtest.poolContains($0) }
         XCTAssertEqual(sent.count, 1, "one transaction reached the node, proxy log: \(proxy.events.joined(separator: " | "))")
         let sentTxid = try XCTUnwrap(sent.first)

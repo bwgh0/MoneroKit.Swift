@@ -1363,7 +1363,7 @@ class MoneroCore {
                 // The tx keys of the part that went out exist only in
                 // wallet2's memory until a store: store before the throw.
                 storeWallet(walletPointer: walletPtr)
-                throw MoneroCoreError.transactionCommitFailed(MoneroCoreError.partialCommitMessage(sent: total - left, total: total))
+                throw MoneroCoreError.transactionCommitFailed(MoneroCoreError.partialCommitMessage(sent: total - left, total: total, firstUnsentError: error))
             }
             throw MoneroCoreError.transactionCommitFailed(error)
         }
